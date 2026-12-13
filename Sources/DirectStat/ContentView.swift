@@ -133,10 +133,14 @@ struct ResultsView: View {
     var body: some View {
         VSplitView {
             HSplitView {
+                // HSplitView ignores idealWidth and opens at 50/50, which pushed
+                // the Size, Items and Modified columns out of sight. Capping the
+                // side panel gives the outline every extra point of width.
                 OutlineTree()
-                    .frame(minWidth: 420, idealWidth: 680, maxWidth: .infinity)
+                    .frame(minWidth: 560, maxWidth: .infinity)
+                    .layoutPriority(1)
                 SidePanel()
-                    .frame(minWidth: 280, idealWidth: 360, maxWidth: .infinity)
+                    .frame(minWidth: 320, idealWidth: 340, maxWidth: 440)
             }
             .frame(minHeight: 180, idealHeight: 340)
             TreemapPane()

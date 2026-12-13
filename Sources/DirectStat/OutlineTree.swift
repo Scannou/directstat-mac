@@ -15,6 +15,30 @@ final class OutlineItem {
     }
 }
 
+/// Column widths restored from a wider window are applied before the outline
+/// has its real width, and column autoresizing only runs on later resizes, so
+/// Size, Items and Modified could start out of sight. After the first layout
+/// this shrinks the growable columns (Name, % bar) until everything fits.
+final class FittingScrollView: NSScrollView {
+    private var fitted = false
+
+    override func layout() {
+        super.layout()
+        guard !fitted, let table = documentView as? NSTableView else { return }
+        let available = contentView.bounds.width
+        guard available > 0 else { return }
+        fitted = true
+        let columns = table.tableColumns
+        let used = columns.reduce(0) { $0 + $1.width + table.intercellSpacing.width }
+        let excess = used - available
+        let shrinkable = columns.filter { $0.resizingMask.contains(.autoresizingMask) }
+        let slack = shrinkable.reduce(0) { $0 + $1.width - $1.minWidth }
+        guard excess > 0, slack > 0 else { return }
+        let ratio = min(1, excess / slack)
+        for c in shrinkable { c.width -= (c.width - c.minWidth) * ratio }
+    }
+}
+
 struct OutlineTree: NSViewRepresentable {
     @EnvironmentObject var model: AppModel
 
@@ -74,7 +98,7 @@ struct OutlineTree: NSViewRepresentable {
         ov.menu = menu
         context.coordinator.outline = ov
 
-        let scroll = NSScrollView()
+        let scroll = FittingScrollView()
         scroll.documentView = ov
         scroll.hasVerticalScroller = true
         scroll.hasHorizontalScroller = true
