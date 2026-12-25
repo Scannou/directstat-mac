@@ -2,18 +2,20 @@ import DirectStatCore
 import Foundation
 
 private let similarUsage = """
-usage: directstat-cli similar <folder>... [--top N] [--threads N] [--min-side PX]
-                              [--hash-distance N] [--vision-distance X] [--no-vision]
+usage: directstat-cli similar <folder>... [--videos] [--top N] [--threads N]
+                              [--min-side PX] [--hash-distance N] [--vision-distance X]
+                              [--no-vision]
 
-Finds photos that look the same, even in another size, quality or format.
+Finds photos (or videos) that look the same, even in another size, quality or format.
 Give several folders to compare them with each other. Only reads files.
 
+  --videos             compare videos instead of photos
   --top N              groups to print, 0 = all (default 20)
-  --threads N          photos read at once (default: all cores; try 2 for a hard disk)
-  --min-side PX        skip pictures with a shorter side below this (default 200)
-  --hash-distance N    how different the first, quick match may be, 0-63 (default 8)
-  --vision-distance X  how different the confirmed match may be (default 0.35)
-  --no-vision          skip the confirmation: faster, more false matches
+  --threads N          files read at once (default: all cores, 4 for videos; try 2 for a hard disk)
+  --min-side PX        skip files with a shorter side below this (default 200, videos 100)
+  --hash-distance N    how different the fingerprints may be, 0-63 (default 8)
+  --vision-distance X  photos: how different the confirmed match may be (default 0.35)
+  --no-vision          photos: skip the confirmation: faster, more false matches
 """
 
 private func fail(_ message: String) -> Never {
@@ -33,6 +35,7 @@ func runSimilar(_ arguments: [String]) -> Never {
     }
     while let a = args.next() {
         switch a {
+        case "--videos": options.kind = .videos
         case "--top": top = number(a, atLeast: 0)
         case "--threads": options.threads = number(a, atLeast: 1)
         case "--min-side": options.minSide = number(a, atLeast: 1)
@@ -53,7 +56,7 @@ func runSimilar(_ arguments: [String]) -> Never {
         else { fail("not a folder: \(f)") }
     }
 
-    let finder = SimilarPhotoFinder(options: options)
+    let finder = SimilarFinder(options: options)
     let showProgress = isatty(STDERR_FILENO) != 0
     let ticker = Thread {
         while !Thread.current.isCancelled {
@@ -70,22 +73,23 @@ func runSimilar(_ arguments: [String]) -> Never {
     ticker.cancel()
     if showProgress { FileHandle.standardError.write("\r\u{1B}[K".data(using: .utf8)!) }
 
-    printReport(report, top: top)
+    printReport(report, kind: options.kind, top: top)
     exit(0)
 }
 
-private func printReport(_ r: SimilarReport, top: Int) {
+private func printReport(_ r: SimilarReport, kind: MediaKind, top: Int) {
+    let noun = kind == .photos ? "photos" : "videos"
     let shown = top == 0 ? r.groups[...] : r.groups.prefix(top)
     for (n, g) in shown.enumerated() {
-        print("Group \(n + 1): \(g.copies.count + 1) photos, \(fmt(g.reclaimable)) in extra copies")
-        printPhoto(g.best, tag: "best", note: "")
+        print("Group \(n + 1): \(g.copies.count + 1) \(noun), \(fmt(g.reclaimable)) in extra copies")
+        printFile(g.best, tag: "best", note: "")
         for c in g.copies {
             var note = "identical"
             if !c.identical {
-                note = "hash \(c.hashDistance)"
+                note = String(format: kind == .photos ? "hash %.0f" : "hash %.1f", c.hashDistance)
                 if let v = c.visionDistance { note += String(format: ", vision %.2f", v) }
             }
-            printPhoto(c.photo, tag: "copy", note: "  (\(note))")
+            printFile(c.file, tag: "copy", note: "  (\(note))")
         }
         print("")
     }
@@ -95,10 +99,10 @@ private func printReport(_ r: SimilarReport, top: Int) {
 
     let copies = r.groups.reduce(0) { $0 + $1.copies.count }
     print("\(r.groups.count) groups, \(copies) extra copies, \(fmt(r.groups.reduce(0) { $0 + $1.reclaimable }))")
-    print("\(r.compared) photos compared, \(r.candidates) had a quick match")
+    print("\(r.compared) \(noun) compared, \(r.candidates) had a quick match")
     let skipped = [
         (r.tooSmall, "too small"), (r.blank, "almost blank"), (r.notDownloaded, "only in iCloud"),
-        (r.unreadable, "unreadable"),
+        (r.unreadable, "unreadable"), (r.unsupported, "in a format macOS can't read"),
     ].filter { $0.0 > 0 }.map { "\($0.0) \($0.1)" }
     if !skipped.isEmpty { print("Skipped: " + skipped.joined(separator: ", ")) }
     if r.unreadableFolders > 0 {
@@ -108,12 +112,20 @@ private func printReport(_ r: SimilarReport, top: Int) {
         print("\(r.visionFailures) photos could not be confirmed by Vision; only identical copies of them are listed")
     }
     let rate = r.hashTime > 0 ? Double(r.compared) / r.hashTime : 0
-    print(String(format: "Time: list %.1f s, read %.1f s (%.0f photos/s), compare %.1f s, confirm %.1f s",
+    print(String(format: "Time: list %.1f s, read %.1f s (%.\(kind == .photos ? 0 : 1)f \(noun)/s), compare %.1f s, confirm %.1f s",
                  r.scanTime, r.hashTime, rate, r.compareTime, r.confirmTime))
 }
 
-private func printPhoto(_ p: Photo, tag: String, note: String) {
+private func printFile(_ p: MediaFile, tag: String, note: String) {
     let library = p.inPhotosLibrary ? "  [Photos library: delete it in Photos]" : ""
+    let length = p.duration > 0 ? pad(clock(p.duration), 9) + " " : ""
     print("  \(tag) \(pad("\(p.width)x\(p.height)", 11)) \(pad(fmt(p.bytes), 9))"
-          + "  \(Paths.withoutDataVolume(p.path))\(note)\(library)")
+          + " \(length) \(Paths.withoutDataVolume(p.path))\(note)\(library)")
+}
+
+/// 75 -> "1:15", 3675 -> "1:01:15"
+private func clock(_ seconds: Double) -> String {
+    let s = Int(seconds.rounded())
+    return s >= 3600 ? String(format: "%d:%02d:%02d", s / 3600, s / 60 % 60, s % 60)
+                     : String(format: "%d:%02d", s / 60, s % 60)
 }

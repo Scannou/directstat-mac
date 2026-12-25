@@ -1,3 +1,4 @@
+import AVFoundation
 import CoreGraphics
 import Darwin
 import Foundation
@@ -5,8 +6,8 @@ import ImageIO
 import Synchronization
 import Vision
 
-/// One photo on disk, with what is needed to compare it to others.
-public struct Photo: Sendable {
+/// One photo or video on disk, with what is needed to compare it to others.
+public struct MediaFile: Sendable {
     public let path: String
     /// Length of the file.
     public let bytes: Int64
@@ -18,10 +19,15 @@ public struct Photo: Sendable {
     /// Size in pixels as displayed (rotation applied).
     public var width: Int
     public var height: Int
-    public var hash: UInt64
+    /// Length in seconds; 0 for a photo.
+    public var duration: Double
+    /// One perceptual hash for a photo, one per sampled frame for a video.
+    /// Nil for an almost blank frame.
+    public var hashes: [UInt64?]
 
     public init(path: String, bytes: Int64 = 0, allocated: Int64 = 0, modTime: Int = 0,
-                inPhotosLibrary: Bool = false, width: Int = 0, height: Int = 0, hash: UInt64 = 0) {
+                inPhotosLibrary: Bool = false, width: Int = 0, height: Int = 0,
+                duration: Double = 0, hashes: [UInt64?] = []) {
         self.path = path
         self.bytes = bytes
         self.allocated = allocated
@@ -29,11 +35,12 @@ public struct Photo: Sendable {
         self.inPhotosLibrary = inPhotosLibrary
         self.width = width
         self.height = height
-        self.hash = hash
+        self.duration = duration
+        self.hashes = hashes
     }
 
     /// Best copy first: most pixels, then largest file, then oldest.
-    static func byQuality(_ a: Photo, _ b: Photo) -> Bool {
+    static func byQuality(_ a: MediaFile, _ b: MediaFile) -> Bool {
         let pa = a.width * a.height, pb = b.width * b.height
         if pa != pb { return pa > pb }
         if a.bytes != b.bytes { return a.bytes > b.bytes }
@@ -42,9 +49,31 @@ public struct Photo: Sendable {
     }
 
     /// Same proportions within 3%, so cropped versions don't count as copies.
-    func hasSameShape(as other: Photo) -> Bool {
+    func hasSameShape(as other: MediaFile) -> Bool {
         let a = Double(width) * Double(other.height), b = Double(height) * Double(other.width)
         return max(a, b) <= min(a, b) * 1.03
+    }
+
+    /// Converting a video can add or drop a few frames at the end. Sampled
+    /// frames shift with the length, so the tolerance has to stay small.
+    func hasSameDuration(as other: MediaFile) -> Bool {
+        abs(duration - other.duration) <= 0.5 + 0.0005 * max(duration, other.duration)
+    }
+
+    /// Hash bits that differ, averaged over all frames. Nil if the two have
+    /// another shape or length, or too few frames in common to tell.
+    func distance(to other: MediaFile) -> Double? {
+        guard hashes.count == other.hashes.count, hasSameDuration(as: other), hasSameShape(as: other)
+        else { return nil }
+        var bits = 0, both = 0, either = 0
+        for i in hashes.indices {
+            let a = hashes[i], b = other.hashes[i]
+            if a != nil || b != nil { either += 1 }
+            if let a, let b { both += 1; bits += PerceptualHash.distance(a, b) }
+        }
+        // Blank in only one of them is a mismatch: tolerate a few, not most.
+        guard both >= min(3, hashes.count), both * 2 >= either else { return nil }
+        return Double(bits) / Double(both)
     }
 }
 
@@ -118,35 +147,48 @@ public enum PerceptualHash {
     public static func distance(_ a: UInt64, _ b: UInt64) -> Int { (a ^ b).nonzeroBitCount }
 }
 
+public enum MediaKind: Sendable { case photos, videos }
+
 public struct SimilarOptions: Sendable {
-    /// Most hash bits that may differ.
+    public var kind = MediaKind.photos
+    /// Most hash bits that may differ (for videos, the average per frame).
     public var maxHashDistance = 8
     /// Largest Vision feature distance that still counts as the same picture.
     public var maxVisionDistance: Float = 0.35
-    /// Confirm hash matches with Vision.
+    /// Confirm hash matches with Vision. Photos only: ten matching frames and
+    /// a matching length are already strong evidence for a video.
     public var useVision = true
-    /// Ignore pictures whose shorter side is below this (icons, thumbnails).
-    public var minSide = 200
-    public var threads = ProcessInfo.processInfo.activeProcessorCount
+    /// Ignore files whose shorter side is below this (icons, thumbnails).
+    /// Nil picks a default: old phone videos are smaller than any real photo.
+    public var minSide: Int?
+    /// Files read at once. Nil picks a default: videos share few hardware decoders.
+    public var threads: Int?
     public init() {}
+
+    var effectiveMinSide: Int { minSide ?? (kind == .photos ? 200 : 100) }
+    var effectiveThreads: Int {
+        let cores = ProcessInfo.processInfo.activeProcessorCount
+        return max(1, threads ?? (kind == .photos ? cores : min(cores, 4)))
+    }
 }
 
-/// A lower-ranked copy of the best photo in its group.
+/// A lower-ranked copy of the best file in its group.
 public struct SimilarCopy: Sendable {
-    public let photo: Photo
+    public let file: MediaFile
     /// Byte-for-byte the same file as the best one.
     public let identical: Bool
-    public let hashDistance: Int
+    /// See `SimilarOptions.maxHashDistance`.
+    public let hashDistance: Double
     /// Nil if Vision wasn't used.
     public let visionDistance: Float?
 }
 
 public struct SimilarGroup: Sendable {
-    public let best: Photo
+    public let best: MediaFile
     public let copies: [SimilarCopy]
     /// Space the copies take, without those that belong to a Photos library.
     public var reclaimable: Int64 {
-        copies.reduce(0) { $0 + ($1.photo.inPhotosLibrary ? 0 : $1.photo.allocated) }
+        copies.reduce(0) { $0 + ($1.file.inPhotosLibrary ? 0 : $1.file.allocated) }
     }
 }
 
@@ -160,6 +202,8 @@ public struct SimilarReport: Sendable {
     public var tooSmall = 0
     public var blank = 0
     public var unreadable = 0
+    /// Videos in a format macOS can't decode.
+    public var unsupported = 0
     public var unreadableFolders = 0
     public var visionFailures = 0
 
@@ -169,19 +213,28 @@ public struct SimilarReport: Sendable {
     public var confirmTime: TimeInterval = 0
 }
 
-/// Finds photos that look the same. Only reads files, never changes them.
-public final class SimilarPhotoFinder: @unchecked Sendable {
+/// Finds photos or videos that look the same. Only reads files, never changes them.
+public final class SimilarFinder: @unchecked Sendable {
     public enum Stage: String, Sendable {
-        case scanning = "Listing files", hashing = "Reading photos"
+        case scanning = "Listing files", hashing = "Reading files"
         case comparing = "Comparing", confirming = "Confirming matches"
     }
 
     static let rawExtensions: Set<String> = [
         "dng", "cr2", "cr3", "nef", "arw", "raf", "orf", "rw2", "pef", "srw",
     ]
-    static let extensions: Set<String> = rawExtensions.union([
+    static let photoExtensions: Set<String> = rawExtensions.union([
         "jpg", "jpeg", "jpe", "heic", "heif", "hif", "png", "tif", "tiff", "webp", "avif", "bmp", "jp2",
     ])
+    /// Without "ts", which is far more often TypeScript than video.
+    static let videoExtensions: Set<String> = [
+        "mov", "mp4", "m4v", "qt", "3gp", "3g2", "avi", "mpg", "mpeg", "mts", "m2ts",
+    ]
+    static let unsupportedVideoExtensions: Set<String> = [
+        "mkv", "webm", "wmv", "flv", "ogv", "rm", "rmvb", "divx", "vob",
+    ]
+    /// Frames compared per video.
+    static let frameCount = 10
 
     private let options: SimilarOptions
     private let done = Atomic<Int>(0)
@@ -205,7 +258,7 @@ public final class SimilarPhotoFinder: @unchecked Sendable {
 
         var start = Date()
         begin(.scanning, total: 0)
-        var found: [Photo] = []
+        var found: [MediaFile] = []
         var seen: Set<FileKey> = []
         for folder in folders {
             guard let result = DiskScanner(path: folder).run() else { continue }
@@ -220,15 +273,16 @@ public final class SimilarPhotoFinder: @unchecked Sendable {
         report.hashTime = Date().timeIntervalSince(start)
 
         start = Date()
-        let candidates = photosWithMatch(photos)
+        let candidates = filesWithMatch(photos)
         report.candidates = candidates.count
         report.compareTime = Date().timeIntervalSince(start)
 
         start = Date()
-        let prints = options.useVision ? featurePrints(candidates) : [:]
-        if options.useVision { report.visionFailures = candidates.count - prints.count }
-        let limit = options.maxVisionDistance, useVision = options.useVision
-        report.groups = SimilarPhotoFinder.group(candidates, maxHashDistance: options.maxHashDistance) { a, b in
+        let useVision = options.useVision && options.kind == .photos
+        let prints = useVision ? featurePrints(candidates) : [:]
+        if useVision { report.visionFailures = candidates.count - prints.count }
+        let limit = options.maxVisionDistance
+        report.groups = SimilarFinder.group(candidates, maxHashDistance: Double(options.maxHashDistance)) { a, b in
             let pa = candidates[a], pb = candidates[b]
             if pa.bytes == pb.bytes, FileManager.default.contentsEqual(atPath: pa.path, andPath: pb.path) {
                 return Verdict(accepted: true, identical: true)
@@ -247,11 +301,12 @@ public final class SimilarPhotoFinder: @unchecked Sendable {
 
     private struct FileKey: Hashable { let device: dev_t; let inode: UInt64 }
 
-    private func collect(_ result: ScanResult, into photos: inout [Photo], seen: inout Set<FileKey>,
+    private func collect(_ result: ScanResult, into photos: inout [MediaFile], seen: inout Set<FileKey>,
                          report: inout SimilarReport) {
-        let wanted = Dictionary(uniqueKeysWithValues: result.types.map {
-            ($0.id, SimilarPhotoFinder.extensions.contains($0.ext))
-        })
+        let extensions = options.kind == .photos ? SimilarFinder.photoExtensions : SimilarFinder.videoExtensions
+        let wanted = Set(result.types.filter { extensions.contains($0.ext) }.map(\.id))
+        let unsupported = options.kind == .photos ? [] : Set(
+            result.types.filter { SimilarFinder.unsupportedVideoExtensions.contains($0.ext) }.map(\.id))
         var stack = [(node: result.root, path: result.rootPath,
                       inLibrary: result.rootPath.contains(".photoslibrary/"))]
         while let (node, path, inLibrary) = stack.popLast() {
@@ -264,7 +319,9 @@ public final class SimilarPhotoFinder: @unchecked Sendable {
                 stack.append((d, base + d.name, inLibrary || isLibrary))
             }
             if isLibrary { continue }
-            for f in node.files where wanted[f.typeID] == true && !f.name.hasPrefix("._") {
+            for f in node.files where !f.name.hasPrefix("._") {
+                if unsupported.contains(f.typeID) { report.unsupported += 1 }
+                guard wanted.contains(f.typeID) else { continue }
                 let file = base + f.name
                 var st = stat()
                 guard f.exactName, lstat(file, &st) == 0 else { report.unreadable += 1; continue }
@@ -273,31 +330,30 @@ public final class SimilarPhotoFinder: @unchecked Sendable {
                 guard seen.insert(FileKey(device: st.st_dev, inode: st.st_ino)).inserted else { continue }
                 // Only in iCloud: reading it would start a download.
                 if st.st_flags & UInt32(SF_DATALESS) != 0 { report.notDownloaded += 1; continue }
-                photos.append(Photo(path: file, bytes: st.st_size, allocated: Int64(st.st_blocks) * 512,
+                photos.append(MediaFile(path: file, bytes: st.st_size, allocated: Int64(st.st_blocks) * 512,
                                     modTime: st.st_mtimespec.tv_sec, inPhotosLibrary: inLibrary))
             }
         }
     }
 
-    // MARK: - Reading photos
+    // MARK: - Reading files
 
-    private enum Outcome { case ok(Photo), tooSmall, blank, unreadable }
+    private enum Outcome: Sendable { case ok(MediaFile), tooSmall, blank, unreadable }
 
-    private func readHashes(_ found: [Photo], report: inout SimilarReport) -> [Photo] {
+    private func readHashes(_ found: [MediaFile], report: inout SimilarReport) -> [MediaFile] {
         begin(.hashing, total: found.count)
-        let outcomes = parallelMap(found.count) { [options] i -> Outcome in
-            var photo = found[i]
-            guard let source = SimilarPhotoFinder.open(photo.path),
-                  let size = SimilarPhotoFinder.displaySize(source) else { return .unreadable }
-            guard min(size.width, size.height) >= options.minSide else { return .tooSmall }
-            guard let image = SimilarPhotoFinder.thumbnail(source, path: photo.path) else { return .unreadable }
-            guard let hash = PerceptualHash.hash(image) else { return .blank }
-            photo.width = size.width
-            photo.height = size.height
-            photo.hash = hash
-            return .ok(photo)
+        let kind = options.kind, minSide = options.effectiveMinSide
+        let outcomes = parallelMap(found.count) { i -> Outcome in
+            switch kind {
+            case .photos: return SimilarFinder.readPhoto(found[i], minSide: minSide)
+            case .videos:
+                // A damaged file must not hold up the whole run.
+                return SimilarFinder.blocking(timeout: 120) {
+                    await SimilarFinder.readVideo(found[i], minSide: minSide)
+                } ?? .unreadable
+            }
         }
-        var photos: [Photo] = []
+        var photos: [MediaFile] = []
         for o in outcomes {
             switch o {
             case .ok(let p): photos.append(p)
@@ -307,6 +363,74 @@ public final class SimilarPhotoFinder: @unchecked Sendable {
             }
         }
         return photos
+    }
+
+    private static func readPhoto(_ file: MediaFile, minSide: Int) -> Outcome {
+        guard let source = open(file.path), let size = displaySize(source) else { return .unreadable }
+        guard min(size.width, size.height) >= minSide else { return .tooSmall }
+        guard let image = thumbnail(source, path: file.path) else { return .unreadable }
+        guard let hash = PerceptualHash.hash(image) else { return .blank }
+        var photo = file
+        photo.width = size.width
+        photo.height = size.height
+        photo.hashes = [hash]
+        return .ok(photo)
+    }
+
+    private static func readVideo(_ file: MediaFile, minSide: Int) async -> Outcome {
+        let asset = AVURLAsset(url: URL(fileURLWithPath: file.path))
+        // The picture track's own length: sound often runs a little longer.
+        guard let track = try? await asset.loadTracks(withMediaType: .video).first,
+              let (size, transform, range) = try? await track.load(.naturalSize, .preferredTransform, .timeRange),
+              range.duration.seconds.isFinite, range.duration.seconds > 0 else { return .unreadable }
+        let shown = CGRect(origin: .zero, size: size).applying(transform)
+        var video = file
+        video.width = Int(shown.width.rounded())
+        video.height = Int(shown.height.rounded())
+        video.duration = range.duration.seconds
+        guard min(video.width, video.height) >= minSide else { return .tooSmall }
+
+        let generator = AVAssetImageGenerator(asset: asset)
+        generator.appliesPreferredTrackTransform = true
+        generator.maximumSize = CGSize(width: 360, height: 360)
+        // Exact times: the nearest keyframe is quicker to get, but it is a
+        // different moment in every re-encoded copy.
+        generator.requestedTimeToleranceBefore = .zero
+        generator.requestedTimeToleranceAfter = .zero
+        let times = (0..<frameCount).map { i in
+            range.start + CMTime(seconds: video.duration * (Double(i) + 0.5) / Double(frameCount),
+                                 preferredTimescale: 60_000)
+        }
+        var hashes = [UInt64?](repeating: nil, count: frameCount)
+        var decoded = 0
+        for await result in generator.images(for: times) {
+            guard let image = try? result.image,
+                  let i = times.firstIndex(where: { $0 == result.requestedTime }) else { continue }
+            decoded += 1
+            hashes[i] = PerceptualHash.hash(image)
+        }
+        guard decoded > 0 else { return .unreadable }
+        guard hashes.contains(where: { $0 != nil }) else { return .blank }
+        video.hashes = hashes
+        return .ok(video)
+    }
+
+    /// Waits for async work on one of our own threads (never on a Swift
+    /// concurrency thread, which this would block). Nil after `timeout` seconds.
+    private static func blocking<T: Sendable>(timeout: TimeInterval,
+                                              _ body: @escaping @Sendable () async -> T) -> T? {
+        let box = Results<T>(count: 1)
+        let finished = DispatchSemaphore(value: 0)
+        let task = Task.detached(priority: .userInitiated) {
+            let value = await body()
+            box.lock.withLock { box.items[0] = value }
+            finished.signal()
+        }
+        if finished.wait(timeout: .now() + timeout) == .timedOut {
+            task.cancel()
+            return nil
+        }
+        return box.lock.withLock { box.items[0] }
     }
 
     private static func open(_ path: String) -> CGImageSource? {
@@ -342,11 +466,19 @@ public final class SimilarPhotoFinder: @unchecked Sendable {
 
     // MARK: - Matching
 
-    /// Photos whose hash is close to that of at least one other photo.
-    private func photosWithMatch(_ photos: [Photo]) -> [Photo] {
+    /// Files whose hashes are close to those of at least one other file.
+    private func filesWithMatch(_ photos: [MediaFile]) -> [MediaFile] {
         begin(.comparing, total: photos.count)
-        let hashes = photos.map(\.hash), limit = options.maxHashDistance
+        let limit = options.maxHashDistance
+        // Photos have a single hash. Checking it on its own first keeps the
+        // comparison of every photo to every other one fast.
+        let hashes = options.kind == .photos ? photos.map { $0.hashes[0]! } : []
         let matched = parallelMap(photos.count) { i -> Bool in
+            if hashes.isEmpty {
+                return photos.indices.contains { j in
+                    j != i && photos[i].distance(to: photos[j]).map { $0 <= Double(limit) } == true
+                }
+            }
             let h = hashes[i]
             return hashes.withUnsafeBufferPointer { p in
                 for j in 0..<p.count where (h ^ p[j]).nonzeroBitCount <= limit {
@@ -356,14 +488,14 @@ public final class SimilarPhotoFinder: @unchecked Sendable {
             }
         }
         // Best first, as `group` expects.
-        return zip(photos, matched).filter(\.1).map(\.0).sorted(by: Photo.byQuality)
+        return zip(photos, matched).filter(\.1).map(\.0).sorted(by: MediaFile.byQuality)
     }
 
-    private func featurePrints(_ photos: [Photo]) -> [Int: VNFeaturePrintObservation] {
+    private func featurePrints(_ photos: [MediaFile]) -> [Int: VNFeaturePrintObservation] {
         begin(.confirming, total: photos.count)
         let prints = parallelMap(photos.count) { i -> VNFeaturePrintObservation? in
-            guard let source = SimilarPhotoFinder.open(photos[i].path),
-                  let image = SimilarPhotoFinder.thumbnail(source, path: photos[i].path) else { return nil }
+            guard let source = SimilarFinder.open(photos[i].path),
+                  let image = SimilarFinder.thumbnail(source, path: photos[i].path) else { return nil }
             let request = VNGenerateImageFeaturePrintRequest()
             request.revision = VNGenerateImageFeaturePrintRequestRevision2
             request.imageCropAndScaleOption = .scaleFill
@@ -381,22 +513,22 @@ public final class SimilarPhotoFinder: @unchecked Sendable {
         var visionDistance: Float?
     }
 
-    /// Groups photos around the best copy. `photos` must be sorted best first.
+    /// Groups files around the best copy. `photos` must be sorted best first.
     /// Every copy is compared to the best one, not to other copies, so a chain
     /// of slightly different pictures doesn't end up in one group.
-    static func group(_ photos: [Photo], maxHashDistance: Int,
+    static func group(_ photos: [MediaFile], maxHashDistance: Double,
                       confirm: (Int, Int) -> Verdict) -> [SimilarGroup] {
         var taken = [Bool](repeating: false, count: photos.count)
         var groups: [SimilarGroup] = []
         for i in photos.indices where !taken[i] {
             var copies: [SimilarCopy] = []
             for j in photos.indices.dropFirst(i + 1) where !taken[j] {
-                let distance = PerceptualHash.distance(photos[i].hash, photos[j].hash)
-                guard distance <= maxHashDistance, photos[i].hasSameShape(as: photos[j]) else { continue }
+                guard let distance = photos[i].distance(to: photos[j]), distance <= maxHashDistance
+                else { continue }
                 let verdict = confirm(i, j)
                 guard verdict.accepted else { continue }
                 taken[j] = true
-                copies.append(SimilarCopy(photo: photos[j], identical: verdict.identical,
+                copies.append(SimilarCopy(file: photos[j], identical: verdict.identical,
                                           hashDistance: distance, visionDistance: verdict.visionDistance))
             }
             if !copies.isEmpty { groups.append(SimilarGroup(best: photos[i], copies: copies)) }
@@ -414,13 +546,13 @@ public final class SimilarPhotoFinder: @unchecked Sendable {
         init(count: Int) { items = Array(repeating: nil, count: count) }
     }
 
-    /// Runs `body` for 0..<count on `options.threads` threads. Counts progress in `done`.
+    /// Runs `body` for 0..<count on several threads. Counts progress in `done`.
     private func parallelMap<T>(_ count: Int, _ body: @escaping @Sendable (Int) -> T) -> [T] {
         let results = Results<T>(count: count)
         let next = Results<Int>(count: 1)
         next.items[0] = 0
         let group = DispatchGroup()
-        for _ in 0..<max(1, min(options.threads, count)) {
+        for _ in 0..<max(1, min(options.effectiveThreads, count)) {
             group.enter()
             let t = Thread { [self] in
                 while true {

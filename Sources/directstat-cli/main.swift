@@ -9,7 +9,7 @@ if CommandLine.arguments.dropFirst().first == "similar" {
 
 let usage = """
 usage: directstat-cli [path] [--top N] [--depth N] [--threads N] [--png out.png] [--size WxH]
-       directstat-cli similar <folder>...   (find photos that look the same; see similar --help)
+       directstat-cli similar <folder>...   (find photos or videos that look the same; see similar --help)
 
 Scans a folder (default: current folder; "/" = whole disk) and prints the
 largest folders, largest files, file types, and cleanup suggestions.
