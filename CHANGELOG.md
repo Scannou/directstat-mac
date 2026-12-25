@@ -1,0 +1,42 @@
+# Changelog
+
+What changed in each release of DirectStat. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow
+[Semantic Versioning](https://semver.org/). Each release's page on GitHub
+carries its section from here plus the list of its commits. Releases before
+0.3.0 are described on the [Releases](https://github.com/Scannou/directstat-mac/releases)
+page only.
+
+## [Unreleased]
+
+## [0.3.0] - 2026-12-25
+
+Finds similar photos and videos, and has a new start screen that keeps
+everything in one window.
+
+### Added
+
+- Similar photos and videos: finds copies that look the same in another size,
+  quality or format, across folders and drives. Compare them side by side, tick
+  the extra ones and move them to the Trash. One file of every group always
+  stays, and files in a Photos library can't be ticked.
+- Buttons to tick all identical or all similar copies. Look through the similar
+  ones first: burst shots and recordings from a fixed camera can match too.
+- Command line: `directstat-cli similar` runs the same search for photos, or for
+  videos with `--videos`. `--show-skipped` lists the files it couldn't read.
+- Start screen: shows free space, says when Full Disk Access is missing, and
+  scans a folder dropped on it.
+- Results stay in memory until you quit: go back and open them again without a
+  rescan.
+
+### Changed
+
+- Everything happens in one window. Folder pickers and confirmations are attached
+  to it.
+- A whole-disk scan shows a progress bar.
+- Closing the window no longer quits the app: click the Dock icon to bring it
+  back, or press ⌘Q to quit.
+- "Rescan" is now called "Scan Again" (⌘R).
+
+[Unreleased]: https://github.com/Scannou/directstat-mac/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/Scannou/directstat-mac/compare/v0.2.1...v0.3.0
