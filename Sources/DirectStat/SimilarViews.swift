@@ -44,6 +44,14 @@ final class SimilarModel: ObservableObject {
     /// What the running search looks for.
     @Published private(set) var searching = Query()
 
+    /// A folder merge in progress.
+    struct Merging { var text: String; var done = 0; var total = 0 }
+    @Published private(set) var merging: Merging?
+    private var folderMerge: FolderMerge?
+    private var mergeTimer: Timer?
+    /// Files are being moved or merged.
+    var isBusy: Bool { isTrashing || merging != nil }
+
     // The last finished search. A cancelled one leaves it alone.
     @Published private(set) var finishedAt: Date?
     @Published private(set) var report = SimilarReport()
@@ -58,13 +66,16 @@ final class SimilarModel: ObservableObject {
     @Published var selected: String?
     /// ID of the group shown side by side. Nil shows the list.
     @Published private(set) var comparing: Int?
+    /// Pairs of folders to merge, and whether they are shown instead of the list.
+    @Published private(set) var folders: [SimilarFolders] = []
+    @Published private(set) var showsFolders = false
 
     private var finder: SimilarFinder?
     private var timer: Timer?
 
     // MARK: Setup
 
-    var folders: [String] {
+    var chosenFolders: [String] {
         switch place {
         case .pictures:
             let url = FileManager.default.urls(for: .picturesDirectory, in: .userDomainMask).first
@@ -127,6 +138,8 @@ final class SimilarModel: ObservableObject {
                 self.failures = [:]
                 self.selected = nil
                 self.comparing = nil
+                self.showsFolders = false
+                self.folders = report.folders
                 self.searched = query
                 self.finishedAt = Date()
                 finished()
@@ -188,6 +201,38 @@ final class SimilarModel: ObservableObject {
         review.setTicked(on, item, in: group)
     }
 
+    // MARK: Folders
+
+    func showFolders() { MainWindow.keepingFrame { showsFolders = true } }
+    func hideFolders() { MainWindow.keepingFrame { showsFolders = false } }
+
+    func startMerging(_ merge: FolderMerge, _ text: String) {
+        folderMerge = merge
+        merging = Merging(text: text)
+        mergeTimer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, let p = self.folderMerge?.progress else { return }
+                self.merging = Merging(text: text, done: p.done, total: p.total)
+            }
+        }
+    }
+
+    func endMerging() {
+        mergeTimer?.invalidate()
+        mergeTimer = nil
+        folderMerge = nil
+        merging = nil
+    }
+
+    func stopMerging() { folderMerge?.cancel() }
+
+    /// After a merge: its files are in the Trash.
+    func folderIsGone(_ path: String) {
+        review.remove(folder: path)
+        folders.removeAll { [$0.first.path, $0.second.path].contains { $0 == path || Paths.contains(path, $0) } }
+        if folders.isEmpty { hideFolders() }
+    }
+
     // MARK: Compare
 
     var comparedGroup: SimilarReview.Group? { review.shown.first { $0.id == comparing } }
@@ -205,7 +250,12 @@ final class SimilarModel: ObservableObject {
 
     /// Arrows and Space in the list, arrows and Esc in the comparison.
     func handleKey(_ key: UInt16) -> Bool {
-        guard !isTrashing else { return false }
+        guard !isBusy else { return false }
+        if showsFolders {
+            guard key == 53 else { return false }
+            hideFolders()
+            return true
+        }
         if comparing != nil {
             switch key {
             case 123: compareNext(-1)
@@ -256,7 +306,7 @@ final class SimilarModel: ObservableObject {
     /// Asks for confirmation, then moves the ticked files to the Trash.
     func trashTicked() {
         let jobs = review.trashJobs
-        guard !jobs.isEmpty, !isTrashing, !MainWindow.hasSheet else { return }
+        guard !jobs.isEmpty, !isBusy, !MainWindow.hasSheet else { return }
         let files = jobs.flatMap(\.files)
         let alert = NSAlert()
         alert.alertStyle = .warning
@@ -364,7 +414,7 @@ struct SimilarSetup: View {
                     .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 12))
                 }
                 HStack(spacing: 16) {
-                    Button { app.findSimilar(model.query, in: model.folders) } label: {
+                    Button { app.findSimilar(model.query, in: model.chosenFolders) } label: {
                         Text(model.query.identicalOnly ? "Find Identical" : "Find Similar").fontWeight(.semibold).padding(.horizontal, 6)
                     }
                     .buttonStyle(.borderedProminent)
@@ -457,19 +507,33 @@ struct SimilarResults: View {
                 // Stays in place under the comparison, so going back finds the
                 // list where it was.
                 let comparing = model.comparedGroup
+                let isCovered = comparing != nil || model.showsFolders
                 SimilarList()
-                    .opacity(comparing == nil ? 1 : 0)
-                    .disabled(comparing != nil)
-                    .accessibilityHidden(comparing != nil)
-                if let comparing { CompareView(group: comparing).id(comparing.id) }
+                    .opacity(isCovered ? 0 : 1)
+                    .disabled(isCovered)
+                    .accessibilityHidden(isCovered)
+                if model.showsFolders {
+                    FolderPairs()
+                } else if let comparing { CompareView(group: comparing).id(comparing.id) }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            Divider()
-            footer.padding(.horizontal, 12).frame(height: 44).background(.bar)
+            if !model.showsFolders {
+                Divider()
+                footer.padding(.horizontal, 12).frame(height: 44).background(.bar)
+            }
         }
-        .disabled(model.isTrashing)
+        .disabled(model.isBusy)
         .overlay {
-            if model.isTrashing {
+            if let m = model.merging {
+                VStack(spacing: 12) {
+                    Text(m.total > 0 ? "\(m.text) \(Fmt.count(m.done)) of \(Fmt.count(m.total)) files" : m.text).monospacedDigit()
+                    ProgressView(value: Double(m.done), total: Double(max(m.total, 1))).frame(width: 260)
+                    Button("Stop") { model.stopMerging() }
+                        .help("Both folders stay. Files copied so far are kept")
+                }
+                .padding(18)
+                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10))
+            } else if model.isTrashing {
                 HStack(spacing: 10) {
                     ProgressView().controlSize(.small)
                     Text("Moving to the Trash…")
@@ -525,6 +589,10 @@ private struct SimilarList: View {
         VStack(spacing: 0) {
             titles
             Divider()
+            if !model.folders.isEmpty {
+                FolderSuggestion()
+                Divider()
+            }
             if model.review.shown.isEmpty {
                 Text(emptyText)
                     .foregroundStyle(.secondary)

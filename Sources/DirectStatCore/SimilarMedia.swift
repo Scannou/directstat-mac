@@ -224,6 +224,8 @@ public struct SimilarReport: Sendable {
     public var unsupported: [SkippedFile] = []
     public var unreadableFolders = 0
     public var visionFailures = 0
+    /// Folders that hold mostly the same files.
+    public var folders: [SimilarFolders] = []
 
     public var scanTime: TimeInterval = 0
     public var hashTime: TimeInterval = 0
@@ -405,6 +407,8 @@ public final class SimilarFinder: @unchecked Sendable {
         report.groups = report.groups.indices.sorted {
             sizes[$0] != sizes[$1] ? sizes[$0] > sizes[$1] : report.groups[$0].best.path < report.groups[$1].best.path
         }.map { report.groups[$0] }
+        report.folders = SimilarFolders.find(in: report.groups, among: found.values.flatMap { $0 },
+                                             roots: folders.map { DiskScanner.resolveRoot($0).path })
         return report
     }
 

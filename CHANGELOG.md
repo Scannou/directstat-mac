@@ -23,6 +23,9 @@ page only.
   and "Move to Trash" act only on what is shown.
 - A notification when a scan or search finishes while you are in another app. Turn it
   off on the progress screen or in the DirectStat menu.
+- Similar photos and videos: suggests folders that hold mostly the same files, and
+  merges them into the one you choose. Files are never overwritten, and the other
+  folder goes to the Trash as a whole.
 - "Remove All" clears the list of folders to compare.
 
 ### Changed

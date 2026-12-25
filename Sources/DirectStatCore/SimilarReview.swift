@@ -106,6 +106,11 @@ public struct SimilarReview: Sendable {
         }
     }
 
+    /// Drops all files in a folder that is gone.
+    public mutating func remove(folder: String) {
+        remove(Set(groups.flatMap { $0.items.map(\.id) }.filter { Paths.contains(folder, $0) }))
+    }
+
     /// Drops files that are gone, and groups with nothing left to compare.
     public mutating func remove(_ paths: Set<String>) {
         ticked.subtract(paths)

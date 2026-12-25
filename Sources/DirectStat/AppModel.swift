@@ -132,6 +132,7 @@ final class AppModel: ObservableObject {
         case .start: return "DirectStat"
         case .similarSetup: return name(of: .similar)
         case .results(.similar):
+            if similar.showsFolders { return "Similar folders" }
             guard let i = similar.comparedIndex else { return name(of: .similar) }
             return "Compare group \(Fmt.count(i + 1)) of \(Fmt.count(similar.review.shown.count))"
         case .scanning(let t), .results(let t): return name(of: t)
@@ -143,6 +144,9 @@ final class AppModel: ObservableObject {
         case .start, .similarSetup: return ""
         case .scanning: return "Scanning…"
         case .results(.similar):
+            if similar.showsFolders {
+                return similar.folders.count == 1 ? "1 pair" : "\(Fmt.count(similar.folders.count)) pairs"
+            }
             if let g = similar.comparedGroup { return "\(Fmt.count(g.items.count)) files, \(g.extraText)" }
             let r = similar.report
             let of = r.stopped ? " of \(Fmt.count(r.compared + r.notCompared))" : ""
@@ -160,7 +164,7 @@ final class AppModel: ObservableObject {
 
     /// One scan at a time, and none while files are being deleted.
     private var canStartScan: Bool {
-        !isScanning && busyMessage == nil && !similar.isTrashing
+        !isScanning && busyMessage == nil && !similar.isBusy
     }
 
     private func go(_ next: Screen) {
@@ -170,6 +174,7 @@ final class AppModel: ObservableObject {
         similar.selected = nil
         MainWindow.keepingFrame {
             similar.stopComparing()
+            similar.hideFolders()
             screen = next
         }
     }
@@ -177,7 +182,8 @@ final class AppModel: ObservableObject {
     /// Leads to the start screen, or from a comparison to its list. Stops a running scan and drops what it
     /// found so far; earlier finished results are kept.
     func goBack() {
-        guard screen != .start, !MainWindow.hasSheet else { return }
+        guard screen != .start, !MainWindow.hasSheet, similar.merging == nil else { return }
+        if screen == .results(.similar), similar.showsFolders { similar.hideFolders(); return }
         if isComparing { similar.stopComparing(); return }
         stopScan()
         refreshSystemState()
@@ -185,7 +191,7 @@ final class AppModel: ObservableObject {
     }
 
     func showResults(_ target: Target) {
-        guard !isScanning, !MainWindow.hasSheet else { return }
+        guard !isScanning, similar.merging == nil, !MainWindow.hasSheet else { return }
         if let slot = target.slot {
             guard let session = sessions[slot] else { return }
             selection = nil
@@ -198,7 +204,7 @@ final class AppModel: ObservableObject {
     }
 
     func openSimilarSetup() {
-        guard !isScanning, !MainWindow.hasSheet else { return }
+        guard !isScanning, similar.merging == nil, !MainWindow.hasSheet else { return }
         go(.similarSetup)
     }
 

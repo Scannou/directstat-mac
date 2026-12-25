@@ -23,7 +23,7 @@ struct ContentView: View {
             if model.screen != .start {
                 ToolbarItem(placement: .navigation) {
                     Button { model.goBack() } label: { Label("Back", systemImage: "chevron.left") }
-                        .help(model.isComparing ? "Back to the list (Esc)" : "Back to start (⌘[)")
+                        .help(model.isComparing || (model.isShowingResults && similar.showsFolders) ? "Back to the list (Esc)" : "Back to start (⌘[)")
                 }
             }
             if model.isComparing {
@@ -32,7 +32,7 @@ struct ContentView: View {
                     Button("Next Group") { similar.compareNext(1) }.help("Right Arrow")
                 }
             } else if model.isShowingResults {
-                if model.screen == .results(.similar), similar.canChooseKind {
+                if model.screen == .results(.similar), similar.canChooseKind, !similar.showsFolders {
                     ToolbarItem(placement: .primaryAction) {
                         Picker("Show", selection: $similar.shownKind) {
                             Text("All").tag(MediaKind?.none)
