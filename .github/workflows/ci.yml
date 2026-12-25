@@ -1,0 +1,30 @@
+name: CI
+
+# Tests and packages every push to main, so a release tag only goes on a
+# commit that is known to build on GitHub's machines.
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      # Pinned to a commit, not a tag that can move: v4.4.0.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Toolchain
+        run: swift --version
+
+      - name: Test
+        run: swift test
+
+      - name: Build and package
+        run: ./scripts/package-release.sh

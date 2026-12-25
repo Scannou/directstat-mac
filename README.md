@@ -58,17 +58,22 @@ The app is ad-hoc signed, so macOS may ask again after a rebuild.
 
 The `VERSION` file holds the version being developed: the next one to be released.
 
-1. When the work is finished, tag that version and push. GitHub Actions checks that the tag matches
-   `VERSION`, runs the tests, builds a universal (Apple Silicon + Intel) app, and publishes a release
-   with `DirectStat-x.y.z.dmg` and its SHA-256:
+1. In [CHANGELOG.md](CHANGELOG.md), rename `## [Unreleased]` to `## [<version>] - <date>`, open a new empty
+   `## [Unreleased]` above it, and update the compare links at the bottom.
+2. Push `main` and wait for the CI workflow to pass. It runs the tests and builds the disk image.
+3. Tag that commit and push the tag:
 
    ```sh
    git tag "v$(cat VERSION)"
-   git push origin main "v$(cat VERSION)"
+   git push origin "v$(cat VERSION)"
    ```
 
-2. Then set `VERSION` to the next version (for example `0.2.1` → `0.2.2`) and commit it, so
-   development builds carry the new number.
+   GitHub Actions checks that the tag matches `VERSION` and has a changelog section, runs the tests, builds a
+   universal (Apple Silicon + Intel) app, and publishes a release with `DirectStat-x.y.z.dmg` and its SHA-256.
+   The release notes are the changelog section, the install steps and the commits since the previous tag;
+   `scripts/release-notes.sh v<version>` prints the first and last part.
+4. Set `VERSION` to the next version (for example `0.3.0` → `0.3.1`) and commit it, so development builds
+   carry the new number.
 
 To build the same disk image locally: `./scripts/package-release.sh` (output in `dist/`).
 

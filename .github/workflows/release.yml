@@ -1,6 +1,7 @@
 name: Release
 
-# VERSION holds the version in development. To release it, push a matching tag:
+# VERSION holds the version in development. To release it, add its section to
+# CHANGELOG.md, push main, wait for CI to pass, then push a matching tag:
 #   git tag "v$(cat VERSION)" && git push origin "v$(cat VERSION)"
 # Then bump VERSION for the next round of development.
 on:
@@ -29,6 +30,8 @@ jobs:
             echo "::error::Tag $GITHUB_REF_NAME doesn't match VERSION file ($file)"
             exit 1
           fi
+          # Fails if CHANGELOG.md has no section for this version.
+          ./scripts/release-notes.sh "$GITHUB_REF_NAME" summary > /dev/null
 
       - name: Toolchain
         run: swift --version
@@ -43,8 +46,13 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          {
+            echo "## Changes"; echo
+            ./scripts/release-notes.sh "$GITHUB_REF_NAME" summary; echo
+            cat build/release-notes.md; echo
+            ./scripts/release-notes.sh "$GITHUB_REF_NAME" commits
+          } > build/notes.md
           gh release create "$GITHUB_REF_NAME" dist/* \
             --verify-tag \
             --title "DirectStat ${GITHUB_REF_NAME#v}" \
-            --notes-file build/release-notes.md \
-            --generate-notes
+            --notes-file build/notes.md
