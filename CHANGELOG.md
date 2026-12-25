@@ -12,6 +12,12 @@ page only.
 ### Added
 
 - Similar photos and videos: choose to look for only photos, only videos or both.
+- "Remove All" clears the list of folders to compare.
+
+### Changed
+
+- Similar photos and videos: results use the whole width. The files of a group
+  are listed under each other, with room for long names and locations.
 
 ## [0.3.0] - 2026-12-25
 

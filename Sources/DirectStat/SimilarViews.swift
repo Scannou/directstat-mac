@@ -78,6 +78,11 @@ final class SimilarModel: ObservableObject {
         if otherFolders.isEmpty, place == .other { place = .pictures }
     }
 
+    func removeAllFolders() {
+        otherFolders = []
+        if place == .other { place = .pictures }
+    }
+
     // MARK: Search
 
     /// Calls `finished` when done, but not after a cancel.
@@ -295,7 +300,15 @@ struct SimilarSetup: View {
                         .accessibilityLabel("Remove \(path)")
                 }
             }
-            Button("Add Folder…") { model.addFolders() }.buttonStyle(.link)
+            HStack {
+                Button("Add Folder…") { model.addFolders() }
+                Spacer()
+                if model.otherFolders.count > 1 {
+                    Button("Remove All") { model.removeAllFolders() }
+                        .help("Clears this list. The folders themselves aren't touched")
+                }
+            }
+            .buttonStyle(.link)
         }
         .font(.callout)
         .padding(.leading, 30)
@@ -319,10 +332,16 @@ struct SimilarResults: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 18) {
-                        ForEach(model.review.groups) { GroupRow(group: $0) }
+                    // The rows sit directly in the lazy stack, so a group with
+                    // hundreds of files doesn't load all its previews at once.
+                    LazyVStack(alignment: .leading, spacing: 0) {
+                        ForEach(model.review.groups) { group in
+                            GroupHeader(group: group)
+                            ForEach(group.items) { FileRow(group: group, item: $0) }
+                        }
                     }
-                    .padding(14)
+                    .padding(.horizontal, 14)
+                    .padding(.bottom, 14)
                 }
             }
             Divider()
@@ -425,67 +444,90 @@ private struct SkippedList: View {
     }
 }
 
-private struct GroupRow: View {
+private struct GroupHeader: View {
     let group: SimilarReview.Group
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text("\(group.items.count) files · \(Fmt.bytes(group.extraBytes)) in extra copies").font(.headline)
-            ScrollView(.horizontal) {
-                LazyHStack(alignment: .top, spacing: 12) {
-                    ForEach(group.items) { FileCard(group: group, item: $0) }
-                }
-                .padding(.bottom, 8)
-            }
-            .frame(height: 300)
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Text("\(group.items.count) files").font(.headline)
+            Text("\(Fmt.bytes(group.extraBytes)) in extra copies").foregroundStyle(.secondary).monospacedDigit()
         }
+        .padding(.top, 18)
+        .padding(.bottom, 8)
+        .padding(.leading, 2)
     }
 }
 
-private struct FileCard: View {
+/// One file across the whole width. The files of a group sit right under each
+/// other, which leaves room for long names and makes the previews easy to compare.
+private struct FileRow: View {
     @EnvironmentObject var model: SimilarModel
     let group: SimilarReview.Group
     let item: SimilarReview.Item
 
+    private var isFirst: Bool { item.id == group.items.first?.id }
+    private var isLast: Bool { item.id == group.items.last?.id }
+
     var body: some View {
         let file = item.file
         let ticked = model.review.isTicked(item)
-        VStack(alignment: .leading, spacing: 5) {
+        HStack(spacing: 16) {
             Thumbnail(path: file.path)
-                .frame(width: 240, height: 180)
+                .frame(width: Thumbnail.size.width, height: Thumbnail.size.height)
                 .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 6))
-                .overlay(RoundedRectangle(cornerRadius: 6).stroke(ticked ? Color.red : .clear, lineWidth: 2))
                 .contentShape(Rectangle())
                 .onTapGesture(count: 2) { model.open(file) }
                 .help("Double-click to open")
-            HStack(spacing: 6) {
-                badge
-                Spacer()
-                if file.inPhotosLibrary {
-                    Text("In Photos library").font(.caption).foregroundStyle(.secondary)
-                        .help("Delete it in the Photos app. Removing it here would damage the library.")
-                } else {
-                    Toggle("Trash", isOn: Binding(
-                        get: { model.review.isTicked(item) },
-                        set: { model.setTicked($0, item, in: group) }))
-                        .toggleStyle(.checkbox)
-                        .disabled(!ticked && !model.review.canTick(item, in: group))
-                        .help(!ticked && !model.review.canTick(item, in: group)
-                              ? "At least one file of the group has to stay" : "Tick to move this file to the Trash")
-                }
+            VStack(alignment: .leading, spacing: 5) {
+                Text((file.path as NSString).lastPathComponent)
+                    .font(.system(size: 14, weight: .medium))
+                    .lineLimit(2).truncationMode(.middle).help(Paths.withoutDataVolume(file.path))
+                Text(details).font(.callout).monospacedDigit()
+                Text(Paths.display((file.path as NSString).deletingLastPathComponent))
+                    .font(.callout).foregroundStyle(.secondary)
+                    .lineLimit(2).truncationMode(.middle).help(Paths.withoutDataVolume(file.path))
             }
-            Text((file.path as NSString).lastPathComponent)
-                .lineLimit(1).truncationMode(.middle).help(Paths.withoutDataVolume(file.path))
-            Text(details).font(.caption).monospacedDigit()
-            Text(Paths.display((file.path as NSString).deletingLastPathComponent))
-                .font(.caption).foregroundStyle(.secondary)
-                .lineLimit(1).truncationMode(.middle).help(Paths.withoutDataVolume(file.path))
+            .frame(maxWidth: .infinity, alignment: .leading)
+            badge.frame(width: 64)
+            Button { model.reveal(file) } label: { Image(systemName: "folder") }
+                .buttonStyle(.borderless)
+                .help("Reveal in Finder")
+                .accessibilityLabel("Reveal in Finder")
+            trashToggle(ticked).frame(width: 74, alignment: .leading)
         }
-        .frame(width: 240)
+        .padding(8)
+        .padding(.trailing, 6)
+        .background {
+            let shape = UnevenRoundedRectangle(
+                topLeadingRadius: isFirst ? 12 : 0, bottomLeadingRadius: isLast ? 12 : 0,
+                bottomTrailingRadius: isLast ? 12 : 0, topTrailingRadius: isFirst ? 12 : 0)
+            shape.fill(.quaternary.opacity(0.5))
+            if ticked { shape.fill(Color.red.opacity(0.14)) }
+        }
+        .overlay(alignment: .top) {
+            if !isFirst { Divider().padding(.leading, Thumbnail.size.width + 24) }
+        }
+        .contentShape(Rectangle())
         .contextMenu {
             Button("Open") { model.open(file) }
             Button("Reveal in Finder") { model.reveal(file) }
             Button("Copy Path") { model.copyPath(file) }
+        }
+    }
+
+    @ViewBuilder
+    private func trashToggle(_ ticked: Bool) -> some View {
+        if item.file.inPhotosLibrary {
+            Text("In Photos library").font(.caption).foregroundStyle(.secondary)
+                .help("Delete it in the Photos app. Removing it here would damage the library.")
+        } else {
+            let canTick = ticked || model.review.canTick(item, in: group)
+            Toggle("Trash", isOn: Binding(
+                get: { model.review.isTicked(item) },
+                set: { model.setTicked($0, item, in: group) }))
+                .toggleStyle(.checkbox)
+                .disabled(!canTick)
+                .help(canTick ? "Tick to move this file to the Trash" : "At least one file of the group has to stay")
         }
     }
 
@@ -500,7 +542,7 @@ private struct FileCard: View {
 
     private var badge: some View {
         let (text, color): (String, Color) =
-            item.id == group.items.first?.id ? ("Best", .blue)
+            isFirst ? ("Best", .blue)
             : group.isIdenticalToBest(item) ? ("Identical", .green) : ("Similar", .orange)
         return Text(text)
             .font(.caption2.bold())
@@ -511,6 +553,7 @@ private struct FileCard: View {
 }
 
 private struct Thumbnail: View {
+    static let size = CGSize(width: 200, height: 130)
     let path: String
     @Environment(\.displayScale) private var scale
     @State private var image: NSImage?
@@ -535,7 +578,7 @@ private struct Thumbnail: View {
         .task(id: path) {
             if let cached = Self.cache.object(forKey: path as NSString) { image = cached; return }
             let request = QLThumbnailGenerator.Request(
-                fileAt: URL(fileURLWithPath: path), size: CGSize(width: 240, height: 180),
+                fileAt: URL(fileURLWithPath: path), size: Self.size,
                 scale: scale, representationTypes: .thumbnail)
             do {
                 let made = try await QLThumbnailGenerator.shared.generateBestRepresentation(for: request).nsImage
