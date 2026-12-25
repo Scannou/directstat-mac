@@ -192,6 +192,12 @@ public struct SimilarGroup: Sendable {
     }
 }
 
+/// A file that could not be compared, and why.
+public struct SkippedFile: Sendable {
+    public let path: String
+    public let reason: String
+}
+
 public struct SimilarReport: Sendable {
     /// Most reclaimable space first.
     public var groups: [SimilarGroup] = []
@@ -201,9 +207,9 @@ public struct SimilarReport: Sendable {
     public var notDownloaded = 0
     public var tooSmall = 0
     public var blank = 0
-    public var unreadable = 0
+    public var unreadable: [SkippedFile] = []
     /// Videos in a format macOS can't decode.
-    public var unsupported = 0
+    public var unsupported: [SkippedFile] = []
     public var unreadableFolders = 0
     public var visionFailures = 0
 
@@ -320,14 +326,23 @@ public final class SimilarFinder: @unchecked Sendable {
             }
             if isLibrary { continue }
             for f in node.files where !f.name.hasPrefix("._") {
-                if unsupported.contains(f.typeID) { report.unsupported += 1 }
-                guard wanted.contains(f.typeID) else { continue }
+                let isUnsupported = unsupported.contains(f.typeID)
+                guard isUnsupported || wanted.contains(f.typeID) else { continue }
                 let file = base + f.name
                 var st = stat()
-                guard f.exactName, lstat(file, &st) == 0 else { report.unreadable += 1; continue }
+                guard f.exactName, lstat(file, &st) == 0 else {
+                    let reason = f.exactName ? String(cString: strerror(errno)) : "file name isn't valid text"
+                    report.unreadable.append(SkippedFile(path: file, reason: reason))
+                    continue
+                }
                 guard st.st_mode & S_IFMT == S_IFREG else { continue }
                 // Hard links, or folders given twice.
                 guard seen.insert(FileKey(device: st.st_dev, inode: st.st_ino)).inserted else { continue }
+                if isUnsupported {
+                    let ext = (f.name as NSString).pathExtension.lowercased()
+                    report.unsupported.append(SkippedFile(path: file, reason: "macOS can't read .\(ext) videos"))
+                    continue
+                }
                 // Only in iCloud: reading it would start a download.
                 if st.st_flags & UInt32(SF_DATALESS) != 0 { report.notDownloaded += 1; continue }
                 photos.append(MediaFile(path: file, bytes: st.st_size, allocated: Int64(st.st_blocks) * 512,
@@ -338,7 +353,7 @@ public final class SimilarFinder: @unchecked Sendable {
 
     // MARK: - Reading files
 
-    private enum Outcome: Sendable { case ok(MediaFile), tooSmall, blank, unreadable }
+    private enum Outcome: Sendable { case ok(MediaFile), tooSmall, blank, unreadable(String) }
 
     private func readHashes(_ found: [MediaFile], report: inout SimilarReport) -> [MediaFile] {
         begin(.hashing, total: found.count)
@@ -350,25 +365,29 @@ public final class SimilarFinder: @unchecked Sendable {
                 // A damaged file must not hold up the whole run.
                 return SimilarFinder.blocking(timeout: 120) {
                     await SimilarFinder.readVideo(found[i], minSide: minSide)
-                } ?? .unreadable
+                } ?? .unreadable("took longer than 2 minutes")
             }
         }
         var photos: [MediaFile] = []
-        for o in outcomes {
+        for (file, o) in zip(found, outcomes) {
             switch o {
             case .ok(let p): photos.append(p)
             case .tooSmall: report.tooSmall += 1
             case .blank: report.blank += 1
-            case .unreadable: report.unreadable += 1
+            case .unreadable(let why): report.unreadable.append(SkippedFile(path: file.path, reason: why))
             }
         }
         return photos
     }
 
     private static func readPhoto(_ file: MediaFile, minSide: Int) -> Outcome {
-        guard let source = open(file.path), let size = displaySize(source) else { return .unreadable }
+        guard let source = open(file.path), let size = displaySize(source) else {
+            return .unreadable("not a picture, or damaged")
+        }
         guard min(size.width, size.height) >= minSide else { return .tooSmall }
-        guard let image = thumbnail(source, path: file.path) else { return .unreadable }
+        guard let image = thumbnail(source, path: file.path) else {
+            return .unreadable("can't decode the picture")
+        }
         guard let hash = PerceptualHash.hash(image) else { return .blank }
         var photo = file
         photo.width = size.width
@@ -379,10 +398,19 @@ public final class SimilarFinder: @unchecked Sendable {
 
     private static func readVideo(_ file: MediaFile, minSide: Int) async -> Outcome {
         let asset = AVURLAsset(url: URL(fileURLWithPath: file.path))
-        // The picture track's own length: sound often runs a little longer.
-        guard let track = try? await asset.loadTracks(withMediaType: .video).first,
-              let (size, transform, range) = try? await track.load(.naturalSize, .preferredTransform, .timeRange),
-              range.duration.seconds.isFinite, range.duration.seconds > 0 else { return .unreadable }
+        let size: CGSize, transform: CGAffineTransform, range: CMTimeRange
+        do {
+            guard let track = try await asset.loadTracks(withMediaType: .video).first else {
+                return .unreadable("no video in this file")
+            }
+            // The picture track's own length: sound often runs a little longer.
+            (size, transform, range) = try await track.load(.naturalSize, .preferredTransform, .timeRange)
+        } catch {
+            return .unreadable(error.localizedDescription)
+        }
+        guard range.duration.seconds.isFinite, range.duration.seconds > 0 else {
+            return .unreadable("unknown length")
+        }
         let shown = CGRect(origin: .zero, size: size).applying(transform)
         var video = file
         video.width = Int(shown.width.rounded())
@@ -403,13 +431,18 @@ public final class SimilarFinder: @unchecked Sendable {
         }
         var hashes = [UInt64?](repeating: nil, count: frameCount)
         var decoded = 0
+        var failure = "can't decode the video"
         for await result in generator.images(for: times) {
-            guard let image = try? result.image,
-                  let i = times.firstIndex(where: { $0 == result.requestedTime }) else { continue }
-            decoded += 1
-            hashes[i] = PerceptualHash.hash(image)
+            do {
+                let image = try result.image
+                guard let i = times.firstIndex(where: { $0 == result.requestedTime }) else { continue }
+                decoded += 1
+                hashes[i] = PerceptualHash.hash(image)
+            } catch {
+                failure = error.localizedDescription
+            }
         }
-        guard decoded > 0 else { return .unreadable }
+        guard decoded > 0 else { return .unreadable(failure) }
         guard hashes.contains(where: { $0 != nil }) else { return .blank }
         video.hashes = hashes
         return .ok(video)

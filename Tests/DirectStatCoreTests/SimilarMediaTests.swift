@@ -164,11 +164,14 @@ final class SimilarMediaTests: XCTestCase {
 
         var options = SimilarOptions()
         options.kind = .videos
-        let path = dir.path
-        let report = await Task.detached { [options] in SimilarFinder(options: options).run(folders: [path]) }.value
+        // The second folder is inside the first: nothing may be listed twice.
+        let folders = [dir.path, dir.path + "/b"]
+        let report = await Task.detached { [options] in SimilarFinder(options: options).run(folders: folders) }.value
         XCTAssertEqual(report.compared, 3)
-        XCTAssertEqual(report.unreadable, 1)
-        XCTAssertEqual(report.unsupported, 1)
+        XCTAssertEqual(report.unreadable.map { ($0.path as NSString).lastPathComponent }, ["broken.mp4"])
+        XCTAssertEqual(report.unreadable.first?.reason.isEmpty, false)
+        XCTAssertEqual(report.unsupported.map { ($0.path as NSString).lastPathComponent }, ["film.mkv"])
+        XCTAssertEqual(report.unsupported.first?.reason, "macOS can't read .mkv videos")
         XCTAssertEqual(report.groups.count, 1)
         let group = try XCTUnwrap(report.groups.first)
         XCTAssertEqual((group.best.path as NSString).lastPathComponent, "original.mov")

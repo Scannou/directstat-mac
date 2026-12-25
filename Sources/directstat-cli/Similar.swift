@@ -4,7 +4,7 @@ import Foundation
 private let similarUsage = """
 usage: directstat-cli similar <folder>... [--videos] [--top N] [--threads N]
                               [--min-side PX] [--hash-distance N] [--vision-distance X]
-                              [--no-vision]
+                              [--no-vision] [--show-skipped]
 
 Finds photos (or videos) that look the same, even in another size, quality or format.
 Give several folders to compare them with each other. Only reads files.
@@ -16,6 +16,7 @@ Give several folders to compare them with each other. Only reads files.
   --hash-distance N    how different the fingerprints may be, 0-63 (default 8)
   --vision-distance X  photos: how different the confirmed match may be (default 0.35)
   --no-vision          photos: skip the confirmation: faster, more false matches
+  --show-skipped       list unreadable and unsupported files, with the reason
 """
 
 private func fail(_ message: String) -> Never {
@@ -26,6 +27,7 @@ private func fail(_ message: String) -> Never {
 func runSimilar(_ arguments: [String]) -> Never {
     var options = SimilarOptions()
     var top = 20
+    var showSkipped = false
     var folders: [String] = []
 
     var args = arguments.makeIterator()
@@ -42,6 +44,7 @@ func runSimilar(_ arguments: [String]) -> Never {
         case "--hash-distance": options.maxHashDistance = number(a, atLeast: 0)
         case "--vision-distance": options.maxVisionDistance = number(a, atLeast: 0)
         case "--no-vision": options.useVision = false
+        case "--show-skipped": showSkipped = true
         case "-h", "--help": print(similarUsage); exit(0)
         default:
             if a.hasPrefix("--") { fail("unknown option \(a)\n\n\(similarUsage)") }
@@ -73,11 +76,11 @@ func runSimilar(_ arguments: [String]) -> Never {
     ticker.cancel()
     if showProgress { FileHandle.standardError.write("\r\u{1B}[K".data(using: .utf8)!) }
 
-    printReport(report, kind: options.kind, top: top)
+    printReport(report, kind: options.kind, top: top, showSkipped: showSkipped)
     exit(0)
 }
 
-private func printReport(_ r: SimilarReport, kind: MediaKind, top: Int) {
+private func printReport(_ r: SimilarReport, kind: MediaKind, top: Int, showSkipped: Bool) {
     let noun = kind == .photos ? "photos" : "videos"
     let shown = top == 0 ? r.groups[...] : r.groups.prefix(top)
     for (n, g) in shown.enumerated() {
@@ -97,14 +100,22 @@ private func printReport(_ r: SimilarReport, kind: MediaKind, top: Int) {
         print("\(r.groups.count - shown.count) more groups, use --top 0 to see all\n")
     }
 
+    if showSkipped {
+        printSkipped(r.unreadable, title: "Unreadable")
+        printSkipped(r.unsupported, title: "Unsupported format")
+    }
+
     let copies = r.groups.reduce(0) { $0 + $1.copies.count }
     print("\(r.groups.count) groups, \(copies) extra copies, \(fmt(r.groups.reduce(0) { $0 + $1.reclaimable }))")
     print("\(r.compared) \(noun) compared, \(r.candidates) had a quick match")
     let skipped = [
         (r.tooSmall, "too small"), (r.blank, "almost blank"), (r.notDownloaded, "only in iCloud"),
-        (r.unreadable, "unreadable"), (r.unsupported, "in a format macOS can't read"),
+        (r.unreadable.count, "unreadable"), (r.unsupported.count, "in a format macOS can't read"),
     ].filter { $0.0 > 0 }.map { "\($0.0) \($0.1)" }
     if !skipped.isEmpty { print("Skipped: " + skipped.joined(separator: ", ")) }
+    if !showSkipped && !(r.unreadable.isEmpty && r.unsupported.isEmpty) {
+        print("Use --show-skipped to list the unreadable and unsupported files")
+    }
     if r.unreadableFolders > 0 {
         print("\(r.unreadableFolders) folders could not be read (grant Full Disk Access to your terminal)")
     }
@@ -114,6 +125,15 @@ private func printReport(_ r: SimilarReport, kind: MediaKind, top: Int) {
     let rate = r.hashTime > 0 ? Double(r.compared) / r.hashTime : 0
     print(String(format: "Time: list %.1f s, read %.1f s (%.\(kind == .photos ? 0 : 1)f \(noun)/s), compare %.1f s, confirm %.1f s",
                  r.scanTime, r.hashTime, rate, r.compareTime, r.confirmTime))
+}
+
+private func printSkipped(_ files: [SkippedFile], title: String) {
+    if files.isEmpty { return }
+    print("\(title): \(files.count)")
+    for f in files.sorted(by: { $0.path < $1.path }) {
+        print("  \(Paths.withoutDataVolume(f.path))  (\(f.reason))")
+    }
+    print("")
 }
 
 private func printFile(_ p: MediaFile, tag: String, note: String) {

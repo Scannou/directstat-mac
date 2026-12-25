@@ -77,11 +77,31 @@ swift run -c release directstat-cli ~ --top 10 --depth 2 --png treemap.png
 
 Prints the largest folders, largest files, file types and cleanup suggestions.
 
+### Similar photos and videos
+
+```sh
+swift run -c release directstat-cli similar ~/Pictures /Volumes/Backup            # photos
+swift run -c release directstat-cli similar --videos ~/Movies /Volumes/Backup     # videos
+```
+
+Finds copies that look the same even in another size, quality or format, within and across the given folders.
+Each group lists the best copy first (most pixels, then largest file). It only reads files and never deletes any.
+
+- **Photos** are matched by a perceptual hash and confirmed with Apple's Vision framework
+- **Videos** are matched by ten frames, length and proportions
+- **Not found**: cropped or rotated photos, trimmed videos, versions with added black bars
+- **Check before deleting**: burst shots, fixed-camera recordings and slideshows can match by mistake.
+  Only copies marked `identical` are the same byte for byte
+- **Skipped**: files that are only in iCloud, and formats macOS can't read, such as MKV and WebM.
+  `--show-skipped` lists unreadable and unsupported files with the reason
+
+`directstat-cli similar --help` shows all options, including the match limits. For a hard disk, try `--threads 2`.
+
 ## Layout
 
 | Path | What |
 |---|---|
-| `Sources/DirectStatCore` | Scanner, tree model, treemap layout/renderer, cleanup rules |
+| `Sources/DirectStatCore` | Scanner, tree model, treemap layout/renderer, cleanup rules, similar photo/video search |
 | `Sources/DirectStat` | The Mac app (SwiftUI, with an `NSOutlineView` for the tree) |
 | `Sources/directstat-cli` | Command-line version |
 | `Tests/DirectStatCoreTests` | `swift test` |
