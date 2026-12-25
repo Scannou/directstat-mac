@@ -5,6 +5,8 @@
 A disk usage viewer for macOS. See which folders fill your disk and what is safe to delete, and find
 duplicate and similar photos and videos.
 
+**Website: [scannou.github.io/directstat-mac](https://scannou.github.io/directstat-mac/)**
+
 Free and open source (MIT). Native SwiftUI + AppKit for Apple Silicon and Intel, no dependencies.
 
 ![DirectStat showing a folder tree sorted by size with modification dates, cleanup suggestions, and a treemap](docs/screenshot.png)
@@ -16,11 +18,13 @@ Free and open source (MIT). Native SwiftUI + AppKit for Apple Silicon and Intel,
 - **Cleanup**: finds known space hogs (Xcode DerivedData, app and tool caches, `node_modules`, Docker image,
   iPhone backups, Trash…) and labels them "Safe to delete" or "Review first"
 - **Largest Files** and **File Types** lists
-- **Similar photos and videos**: finds extra copies across folders and drives, [see below](#similar-photos-and-videos)
+- **Similar photos and videos**: finds extra copies across folders and drives, and merges folders that hold the same
+  files, [see below](#similar-photos-and-videos)
 - **Not in this scan**: on whole-disk scans, shows used space no folder accounts for (snapshots, system, no access)
 - **Delete in place**: move one or several items to the Trash, or delete them permanently. Tree and treemap update
   without a rescan
 - **Fast**: parallel scanner built on `getattrlistbulk`. Results stay in memory until you quit
+- **Notification** when a long scan finishes while you are in another app. Can be turned off in the DirectStat menu
 - **Private**: no network access at all. File names and sizes never leave your Mac
 
 Sizes in the folder tree match `du`: space on disk, with hard links counted once. Copies made with Finder's
@@ -41,7 +45,7 @@ exact build. If DirectStat still can't read some folders, remove it from the Ful
 
 ## Similar photos and videos
 
-![Similar photos and videos: groups of matching files with their dimensions, size and match, one copy ticked for the Trash](docs/similar.png)
+![Similar photos and videos: groups of matching files with their date, dimensions, size and match, two copies ticked for the Trash, and a suggestion to merge two folders](docs/similar.png)
 
 Pick what to look for (photos, videos or both) and where. You can compare several folders or drives with each other.
 
@@ -52,7 +56,15 @@ Pick what to look for (photos, videos or both) and where. You can compare severa
 
 Each group lists the best copy first: most pixels, then largest file. Click a preview to compare the group side by
 side, tick the copies you don't need, and move them to the Trash. One file of every group always stays. Copies that
-share their data on disk aren't counted as space you can free.
+share their data on disk aren't counted as space you can free. After a search for both, you can show only photos or only
+videos.
+
+**Similar folders:** if two folders hold mostly the same files, DirectStat suggests merging them. You choose which one
+stays. Files it doesn't have yet are copied into it and checked, never over another file; only then the other folder goes
+to the Trash, as a whole, so you can put it back. This covers all files in the folder, not only photos and videos.
+
+**Stop** ends a long search early and keeps the matches found so far. Files are read in order of their names, so copies
+with similar names are found early.
 
 **How similar files are matched**
 
@@ -76,7 +88,8 @@ share their data on disk aren't counted as space you can free.
 | ⌘R, ⌘[ | Scan again, go back |
 | Delete, ⌥⌘⌫ | Move the selection to the Trash, delete it permanently |
 | ⌘+, ⌘-, ⌘↑ | Zoom the treemap in or out, select the parent folder |
-| Space, ←, →, Esc | Similar results: compare the selected file's group, previous or next group, back to the list |
+| ↑, ↓, Space | Similar results: select a file, compare its group side by side |
+| ←, →, Esc | Compare: previous or next group, back to the list |
 
 ## Command line
 
@@ -122,6 +135,7 @@ launch, and `--snapshot out.png --snapshot-after 10` saves a picture of the wind
 | `Sources/DirectStat` | The Mac app (SwiftUI, with an `NSOutlineView` for the tree) |
 | `Sources/directstat-cli` | Command-line version |
 | `Tests/DirectStatCoreTests` | Unit tests |
+| `site` | The website, published by a push to `main`. Preview: `python3 scripts/build-site.py build/site && open build/site/index.html` |
 
 ### Releasing
 

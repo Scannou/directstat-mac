@@ -1,0 +1,155 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DirectStat: see what fills your Mac's disk</title>
+<meta name="description" content="Free disk usage viewer for macOS. See which folders take the space, what is safe to delete, and which photos and videos you have more than once.">
+<meta name="theme-color" content="#141827">
+<meta name="color-scheme" content="dark">
+<link rel="canonical" href="https://scannou.github.io/directstat-mac/">
+<meta property="og:type" content="website">
+<meta property="og:title" content="DirectStat: see what fills your Mac's disk">
+<meta property="og:description" content="Which folders take the space, what is safe to delete, and which photos and videos you have more than once. Free and open source.">
+<meta property="og:url" content="https://scannou.github.io/directstat-mac/">
+<meta property="og:image" content="https://scannou.github.io/directstat-mac/img/og.jpg">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" type="image/png" href="img/icon.png">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+
+<header class="top wrap">
+  <a class="brand" href="./"><img src="img/icon.png" width="36" height="36" alt="">DirectStat</a>
+  <nav aria-label="Main">
+    <a href="#cleanup">Cleanup</a>
+    <a href="#similar">Similar photos</a>
+    <a href="#install">Install</a>
+    <a href="https://github.com/Scannou/directstat-mac">GitHub</a>
+  </nav>
+</header>
+
+<main>
+
+<div class="hero wrap">
+  <h1>See what fills your Mac's disk</h1>
+  <p class="lead">DirectStat shows which folders take the space, what is safe to delete, and which photos and videos you have more than once. Free and open source.</p>
+  <div class="actions">
+    <a class="button" id="download" href="https://github.com/Scannou/directstat-mac/releases/latest">Download for macOS</a>
+    <button type="button" class="link" id="news-toggle" aria-expanded="false" aria-controls="news" hidden>What's new</button>
+  </div>
+  <p class="note"><span id="version"></span>macOS 15 or later, Apple silicon and Intel. <a href="#install">The first launch takes one extra step.</a></p>
+  <div id="news" class="news" role="region" aria-label="What's new" tabindex="0" hidden>
+    <!-- changelog: filled in by scripts/build-site.py -->
+    <p><a href="https://github.com/Scannou/directstat-mac/blob/main/CHANGELOG.md">Full changelog</a></p>
+  </div>
+  <img class="window" src="img/disk.webp" width="1708" height="1158" alt="DirectStat after a whole-disk scan: a folder tree sorted by size, cleanup suggestions on the right, and a treemap of all files below">
+</div>
+
+<section class="wrap three" aria-label="What the main window shows">
+  <div><h3>A tree, largest first</h3><p>Every folder with its size, item count and last change. Sort by any of them, and open the big ones until you find the cause.</p></div>
+  <div><h3>A map of the whole disk</h3><p>Files are tiles, sized by the space they take and colored by type. One huge video stands out at a glance. Click a tile to find it in the tree.</p></div>
+  <div><h3>Delete without a rescan</h3><p>Move one or several items to the Trash and the tree and map update in place. It also shows used space that no folder accounts for, such as snapshots.</p></div>
+</section>
+
+<section id="cleanup" class="wrap">
+  <div class="intro">
+    <h2>Knows what can go</h2>
+    <p>The Cleanup list recognizes the usual space hogs, and says for each whether it is <strong class="safe">safe to delete</strong>, because it will be made again when needed, or whether to <strong class="review">review it first</strong>.</p>
+  </div>
+  <!-- The areas are in proportion (not on phones): these are the first six suggestions in the picture above. -->
+  <ul class="map">
+    <li class="review" style="--c:#2f6bff; --d:#12296b"><b>Downloads</b><span>39.63 GB</span><i>Review first</i></li>
+    <li class="safe" style="--c:#28c84f; --d:#114d20"><b>App caches</b><span>26.22 GB</span><i>Safe to delete</i></li>
+    <li class="safe" style="--c:#f03a2e; --d:#64170f"><b>Gradle caches</b><span>6.76 GB</span><i>Safe to delete</i></li>
+    <li class="review" style="--c:#cf45e0; --d:#5b1a66"><b>Docker disk image</b><span>4.42 GB</span><i>Review first</i></li>
+    <li class="safe" style="--c:#ff8a00; --d:#7a3f00"><b>Tool caches</b><span>3 GB</span><i>Safe to delete</i></li>
+    <li class="safe" style="--c:#22bfdc; --d:#0c525f"><b>Build caches</b><span>2.54 GB</span><i>Safe to delete</i></li>
+  </ul>
+  <p class="note">From the scan pictured above<span class="scale">, drawn to scale</span>. It also knows Xcode DerivedData and simulators, <code>node_modules</code>, npm, Maven, Cargo and Go caches, iPhone backups, Messages attachments, the Trash and more.</p>
+</section>
+
+<section id="similar" class="wrap">
+  <div class="intro">
+    <h2>Finds the photos you have twice</h2>
+    <p>The same picture on your Mac, a backup drive and an old phone folder, each in another size or format. DirectStat compares folders and drives by what the photos and videos look like, not by their names.</p>
+  </div>
+  <img class="window" src="img/similar.webp" width="2200" height="1640" loading="lazy" alt="Groups of matching photos with their size, dimensions and match. Two identical copies are ticked for the Trash">
+  <div class="split">
+    <div class="text">
+      <h3>Compare before you delete</h3>
+      <p>Click a preview to see the whole group side by side, at the same size. The best copy comes first: most pixels, then the largest file.</p>
+      <p>Tick what you don't need. One file of every group always stays, and copies that take no extra space aren't counted as savings.</p>
+      <h3>Whole folders twice?</h3>
+      <p>DirectStat points out folders that hold mostly the same files, and merges them into the one you choose. Nothing is overwritten, and the other folder goes to the Trash in one piece.</p>
+      <h3>In a hurry?</h3>
+      <p>Search for identical files only. That is usually much faster, because most files don't have to be opened. You can also stop a long search and keep what it has found, or let it run and get a notification when it's done.</p>
+    </div>
+    <img class="window" src="img/compare.webp" width="2200" height="1640" loading="lazy" alt="One photo in three versions next to each other: the original HEIC, a smaller JPEG and a web version">
+  </div>
+</section>
+
+<section class="wrap private">
+  <h2>Nothing leaves your Mac</h2>
+  <p>DirectStat has no network access at all: no account, no analytics, no update check. File names, sizes and photos stay where they are. The <a href="https://github.com/Scannou/directstat-mac">source code</a> is public if you want to check.</p>
+</section>
+
+<section id="install" class="wrap">
+  <h2>Install</h2>
+  <div class="columns">
+    <ol class="steps">
+      <li><strong>Download the disk image</strong> from the <a href="https://github.com/Scannou/directstat-mac/releases/latest">latest release</a>, open it, and drag DirectStat onto the Applications folder.</li>
+      <li><strong>Allow the first launch.</strong> The app isn't notarized by Apple, so macOS blocks it once. Open <em>System Settings › Privacy &amp; Security</em>, scroll down and click <em>Open Anyway</em>.</li>
+      <li><strong>Turn on Full Disk Access</strong> for DirectStat in <em>System Settings › Privacy &amp; Security</em>, so it can measure every folder. Without it, scans work but miss some files.</li>
+    </ol>
+    <div>
+      <h3>Updating</h3>
+      <p>Replace the app with the new version, then repeat steps 2 and 3. macOS ties these permissions to the exact version.</p>
+      <h3>Prefer the command line?</h3>
+      <p>There is a <a href="https://github.com/Scannou/directstat-mac#command-line">command-line version</a> of both searches, built from the source code.</p>
+      <h3>Something wrong, or an idea?</h3>
+      <p>Please <a href="https://github.com/Scannou/directstat-mac/issues">open an issue</a>.</p>
+    </div>
+  </div>
+</section>
+
+</main>
+
+<footer>
+  <div class="wrap">
+    <span>DirectStat by Scannou. <a href="https://github.com/Scannou/directstat-mac/blob/main/LICENSE">MIT license</a>.</span>
+    <nav aria-label="Links">
+      <a href="https://github.com/Scannou/directstat-mac">GitHub</a>
+      <a href="https://github.com/Scannou/directstat-mac/blob/main/CHANGELOG.md">Changelog</a>
+      <a href="https://scannou.github.io/kathos/">Kathos, audio analyzers for macOS</a>
+    </nav>
+  </div>
+</footer>
+
+<script>
+  // What's new: closed until asked for. The releases are only there in the built page.
+  const news = document.getElementById('news');
+  const toggle = document.getElementById('news-toggle');
+  toggle.hidden = !news.querySelector('.release');
+  toggle.addEventListener('click', () => {
+    news.hidden = !news.hidden;
+    toggle.setAttribute('aria-expanded', String(!news.hidden));
+  });
+
+  // Point the button at the latest disk image itself. The file name carries the version, so ask
+  // GitHub for it; without an answer the button still opens the release page.
+  fetch('https://api.github.com/repos/Scannou/directstat-mac/releases/latest')
+    .then(r => r.ok ? r.json() : Promise.reject(r.status))
+    .then(release => {
+      const dmg = release.assets.find(a => a.name.endsWith('.dmg'));
+      if (!dmg) return;
+      document.getElementById('download').href = dmg.browser_download_url;
+      document.getElementById('version').textContent =
+        `Version ${release.tag_name.replace(/^v/, '')}, ${(dmg.size / 1e6).toFixed(1)} MB. `;
+    })
+    .catch(() => {});
+</script>
+</body>
+</html>
