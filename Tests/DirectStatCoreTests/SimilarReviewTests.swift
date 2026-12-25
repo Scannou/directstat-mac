@@ -1,0 +1,113 @@
+import XCTest
+@testable import DirectStatCore
+
+final class SimilarReviewTests: XCTestCase {
+    private func group(_ best: MediaFile, _ copies: [(MediaFile, Bool)]) -> SimilarGroup {
+        SimilarGroup(best: best, copies: copies.map {
+            SimilarCopy(file: $0.0, identical: $0.1, hashDistance: 0, visionDistance: nil)
+        })
+    }
+
+    private func file(_ path: String, library: Bool = false) -> MediaFile {
+        MediaFile(path: path, bytes: 10, allocated: 10, inPhotosLibrary: library)
+    }
+
+    func testOneFileAlwaysStays() {
+        var r = SimilarReview(groups: [group(file("/a"), [(file("/b"), false), (file("/c"), true)])])
+        XCTAssertTrue(r.ticked.isEmpty)
+        for item in r.groups[0].items { r.setTicked(true, item, in: r.groups[0]) }
+        XCTAssertEqual(r.ticked, ["/a", "/b"])
+        XCTAssertFalse(r.canTick(r.groups[0].items[2], in: r.groups[0]))
+        XCTAssertEqual(r.tickedBytes, 20)
+        XCTAssertEqual(r.trashJobs.first?.staying.map(\.path), ["/c"])
+    }
+
+    func testTickIdenticalKeepsOneExactFile() {
+        var r = SimilarReview(groups: [
+            group(file("/a"), [(file("/b"), true), (file("/similar"), false)]),
+            group(file("/e"), [(file("/f"), false)]),
+        ])
+        r.tickIdentical()
+        XCTAssertEqual(r.ticked, ["/b"])
+
+        r = SimilarReview(groups: [group(file("/c"), [(file("/lib", library: true), true)])])
+        r.setTicked(true, r.groups[0].items[1], in: r.groups[0])
+        XCTAssertTrue(r.ticked.isEmpty, "Photos library files can't be ticked")
+        r.tickIdentical()
+        XCTAssertEqual(r.ticked, ["/c"], "the one in the Photos library stays")
+    }
+
+    func testTickSimilarAddsToIdentical() {
+        var r = SimilarReview(groups: [
+            group(file("/a"), [(file("/b"), true), (file("/c"), false), (file("/lib", library: true), false)]),
+            group(file("/d"), [(file("/e"), false), (file("/f"), false)]),
+        ])
+        r.tickSimilar()
+        XCTAssertEqual(r.ticked, ["/c", "/e", "/f"])
+        XCTAssertEqual(r.tickedWithoutIdentical, 3)
+        r.tickIdentical()
+        XCTAssertEqual(r.ticked, ["/b", "/c", "/e", "/f"])
+        XCTAssertEqual(r.tickedWithoutIdentical, 3)
+
+        // The best one of the second group is ticked by hand: leave the rest alone.
+        r.untickAll()
+        r.setTicked(true, r.groups[1].items[0], in: r.groups[1])
+        r.tickSimilar()
+        XCTAssertEqual(r.ticked, ["/c", "/d"])
+
+        // The best one of the first group is ticked by hand: its twin stays.
+        r.untickAll()
+        r.setTicked(true, r.groups[0].items[0], in: r.groups[0])
+        r.tickIdentical()
+        r.tickSimilar()
+        XCTAssertEqual(r.ticked, ["/a", "/c", "/e", "/f"])
+    }
+
+    func testRemoveDropsFinishedGroups() {
+        var r = SimilarReview(groups: [
+            group(file("/a"), [(file("/b"), true), (file("/c"), false)]),
+            group(file("/d"), [(file("/e"), true)]),
+        ])
+        r.tickIdentical()
+        r.remove(["/a", "/e"])
+        XCTAssertEqual(r.groups.map { $0.items.map(\.id) }, [["/b", "/c"]])
+        XCTAssertEqual(r.ticked, ["/b"])
+        XCTAssertFalse(r.groups[0].isIdenticalToBest(r.groups[0].items[1]))
+    }
+
+    func testTrashJobChecksFilesFirst() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("directstat-review-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let folder = DiskScanner.resolveRoot(dir.path).path
+        func make(_ name: String) throws -> MediaFile {
+            let path = folder + "/" + name
+            try Data(name.utf8).write(to: URL(fileURLWithPath: path))
+            var st = stat()
+            XCTAssertEqual(lstat(path, &st), 0)
+            return MediaFile(path: path, bytes: st.st_size, modTime: st.st_mtimespec.tv_sec)
+        }
+        let keep = try make("keep"), good = try make("good"), changed = try make("changed")
+        try Data("other content".utf8).write(to: URL(fileURLWithPath: changed.path))
+
+        // Records instead of trashing, so the test leaves the real Trash alone.
+        var asked: [String] = []
+        let r = TrashJob(files: [good, changed], staying: [keep]).run { asked.append($0.path) }
+        XCTAssertEqual(asked, [good.path])
+        XCTAssertEqual(r.trashed, [good.path])
+        XCTAssertEqual(r.failures.map(\.path), [changed.path])
+
+        // Nothing may go once the file that should stay is gone.
+        try FileManager.default.removeItem(atPath: keep.path)
+        asked = []
+        let r2 = TrashJob(files: [good], staying: [keep]).run { asked.append($0.path) }
+        XCTAssertTrue(asked.isEmpty)
+        XCTAssertEqual(r2.failures.count, 1)
+    }
+
+    func testCancelledSearchReturnsNil() {
+        let finder = SimilarFinder()
+        finder.cancel()
+        XCTAssertNil(finder.run(folders: [NSTemporaryDirectory()]))
+    }
+}

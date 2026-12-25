@@ -81,7 +81,7 @@ final class SimilarMediaTests: XCTestCase {
         var options = SimilarOptions()
         options.useVision = false
         // The second folder is inside the first: nothing may be counted twice.
-        let report = SimilarFinder(options: options).run(folders: [dir.path, dir.path + "/b"])
+        let report = try XCTUnwrap(SimilarFinder(options: options).run(folders: [dir.path, dir.path + "/b"]))
 
         XCTAssertEqual(report.tooSmall, 1)
         XCTAssertEqual(report.compared, 5)
@@ -166,7 +166,8 @@ final class SimilarMediaTests: XCTestCase {
         options.kind = .videos
         // The second folder is inside the first: nothing may be listed twice.
         let folders = [dir.path, dir.path + "/b"]
-        let report = await Task.detached { [options] in SimilarFinder(options: options).run(folders: folders) }.value
+        let found = await Task.detached { [options] in SimilarFinder(options: options).run(folders: folders) }.value
+        let report = try XCTUnwrap(found)
         XCTAssertEqual(report.compared, 3)
         XCTAssertEqual(report.unreadable.map { ($0.path as NSString).lastPathComponent }, ["broken.mp4"])
         XCTAssertEqual(report.unreadable.first?.reason.isEmpty, false)

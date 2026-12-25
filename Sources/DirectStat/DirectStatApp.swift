@@ -5,6 +5,7 @@ import SwiftUI
 struct DirectStatApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
     @StateObject private var model = AppModel()
+    @StateObject private var similar = SimilarModel()
 
     var body: some Scene {
         Window("DirectStat", id: "main") {
@@ -23,16 +24,18 @@ struct DirectStatApp: App {
                 Button("Rescan") { model.rescan() }
                     .keyboardShortcut("r")
                     .disabled(model.result == nil)
+                Divider()
+                FindSimilarButton()
             }
             CommandMenu("Item") {
                 Button("Reveal in Finder") { model.reveal(model.selectedItems) }
                     .keyboardShortcut("r", modifiers: [.command, .shift])
-                    .disabled(model.selectedItems.isEmpty)
+                    .disabled(model.selectedItems.isEmpty || model.similarWindowIsKey)
                 Button(model.selectedItems.count > 1 ? "Copy Paths" : "Copy Path") {
                     model.copyPaths(model.selectedItems)
                 }
                     .keyboardShortcut("c", modifiers: [.command, .shift])
-                    .disabled(model.selectedItems.isEmpty)
+                    .disabled(model.selectedItems.isEmpty || model.similarWindowIsKey)
                 Button("Select Parent Folder") { model.selectParent() }
                     .keyboardShortcut(.upArrow, modifiers: .command)
                     .disabled(model.selection?.parentDir == nil)
@@ -48,14 +51,21 @@ struct DirectStatApp: App {
                     model.delete(model.selectedItems, permanently: false)
                 }
                     .keyboardShortcut(.delete, modifiers: .command)
-                    .disabled(!model.canDelete(model.selectedItems))
+                    .disabled(!model.canDelete(model.selectedItems) || model.similarWindowIsKey)
                 Button(model.deleteTitle(model.selectedItems, permanently: true)) {
                     model.delete(model.selectedItems, permanently: true)
                 }
                     .keyboardShortcut(.delete, modifiers: [.command, .option])
-                    .disabled(!model.canDelete(model.selectedItems))
+                    .disabled(!model.canDelete(model.selectedItems) || model.similarWindowIsKey)
             }
         }
+
+        Window("Similar Photos & Videos", id: SimilarModel.windowID) {
+            SimilarView()
+                .environmentObject(similar)
+                .environmentObject(model)
+        }
+        .defaultSize(width: 980, height: 720)
     }
 }
 

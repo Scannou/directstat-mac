@@ -37,6 +37,10 @@ final class AppModel: ObservableObject {
     private var scanner: DiskScanner?
     private var timer: Timer?
     private var keyMonitor: Any?
+    /// The window for similar photos. Delete commands of the folder tree must
+    /// not fire while it is in front.
+    weak var similarWindow: NSWindow?
+    @Published private(set) var similarWindowIsKey = false
 
     init() {
         volume = VolumeInfo.forPath("/")
@@ -44,6 +48,15 @@ final class AppModel: ObservableObject {
             let key = event.keyCode, flags = event.modifierFlags
             let handled = MainActor.assumeIsolated { self?.handleDeleteKey(key, flags) ?? false }
             return handled ? nil : event
+        }
+        for name in [NSWindow.didBecomeKeyNotification, NSWindow.didResignKeyNotification] {
+            NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    let isKey = self.isSimilarWindowInFront
+                    if self.similarWindowIsKey != isKey { self.similarWindowIsKey = isKey }
+                }
+            }
         }
         #if DEBUG
         // Dev aid: `DirectStat --scan <path>` starts scanning right away.
@@ -55,6 +68,11 @@ final class AppModel: ObservableObject {
             DispatchQueue.main.async { self.startScan(path) }
         }
         #endif
+    }
+
+    private var isSimilarWindowInFront: Bool {
+        guard let w = similarWindow else { return false }
+        return NSApp.keyWindow === w
     }
 
     var treemapRoot: DirNode? { zoomRoot ?? result?.root }
@@ -148,7 +166,8 @@ final class AppModel: ObservableObject {
         guard deleteKeys.contains(key),
               flags.intersection([.command, .option, .control, .shift]).isEmpty,
               phase == .results, NSApp.modalWindow == nil,
-              let window = NSApp.keyWindow, window === NSApp.mainWindow, window.attachedSheet == nil,
+              let window = NSApp.keyWindow, window === NSApp.mainWindow, window !== similarWindow,
+              window.attachedSheet == nil,
               !(window.firstResponder is NSText),
               canDelete(selectedItems) else { return false }
         delete(selectedItems, permanently: false)
@@ -231,7 +250,7 @@ final class AppModel: ObservableObject {
     /// Items inside another selected folder go with that folder.
     func delete(_ refs: [ItemRef], permanently: Bool) {
         let items = ItemRef.outermost(refs)
-        guard canDelete(items), let result else { return }
+        guard !isSimilarWindowInFront, canDelete(items), let result else { return }
         let trash = NSHomeDirectory() + "/.Trash/"
         // Items already in the Trash can only be deleted for good.
         let permanent = permanently || items.contains { Paths.withoutDataVolume($0.path).hasPrefix(trash) }

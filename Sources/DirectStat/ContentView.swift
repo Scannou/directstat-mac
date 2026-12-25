@@ -48,6 +48,7 @@ struct WelcomeView: View {
                 }
             }
             .controlSize(.large)
+            FindSimilarButton()
             Text("To see every folder, give DirectStat Full Disk Access in System Settings › Privacy & Security.")
                 .font(.caption)
                 .foregroundStyle(.secondary)

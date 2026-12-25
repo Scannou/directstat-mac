@@ -23,6 +23,8 @@ and Intel.
 - **Cleanup** tab: finds known space hogs (Xcode DerivedData, caches, `node_modules`,
   Docker image, Gradle/npm/Maven caches, iPhone backups, Trash…), labeled "Safe to delete" or "Review first"
 - **Largest Files** and **File Types** tabs
+- **Similar photos and videos**: finds copies in another size, quality or format across folders and drives.
+  Compare them side by side, tick the extra ones and move them to the Trash. One file of every group always stays
 - **Not in this scan**: on whole-disk scans, shows used space no folder accounts for (snapshots, system, no access)
 - Move to Trash (Delete key) or delete permanently, with the tree and treemap updated in place.
   ⌘-click or ⇧-click to select several items and delete them in one go
@@ -78,6 +80,8 @@ swift run -c release directstat-cli ~ --top 10 --depth 2 --png treemap.png
 Prints the largest folders, largest files, file types and cleanup suggestions.
 
 ### Similar photos and videos
+
+The same search as in the app, without deleting:
 
 ```sh
 swift run -c release directstat-cli similar ~/Pictures /Volumes/Backup            # photos

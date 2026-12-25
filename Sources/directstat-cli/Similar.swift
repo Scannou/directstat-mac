@@ -72,7 +72,7 @@ func runSimilar(_ arguments: [String]) -> Never {
         }
     }
     ticker.start()
-    let report = finder.run(folders: folders)
+    guard let report = finder.run(folders: folders) else { exit(1) }
     ticker.cancel()
     if showProgress { FileHandle.standardError.write("\r\u{1B}[K".data(using: .utf8)!) }
 

@@ -217,6 +217,8 @@ public struct SimilarReport: Sendable {
     public var hashTime: TimeInterval = 0
     public var compareTime: TimeInterval = 0
     public var confirmTime: TimeInterval = 0
+
+    public init() {}
 }
 
 /// Finds photos or videos that look the same. Only reads files, never changes them.
@@ -244,6 +246,8 @@ public final class SimilarFinder: @unchecked Sendable {
 
     private let options: SimilarOptions
     private let done = Atomic<Int>(0)
+    private let cancelled = Atomic<Bool>(false)
+    private let scanner = Mutex<DiskScanner?>(nil)
     private let stage = Mutex<(stage: Stage, total: Int)>((.scanning, 0))
 
     public init(options: SimilarOptions = SimilarOptions()) { self.options = options }
@@ -258,8 +262,16 @@ public final class SimilarFinder: @unchecked Sendable {
         stage.withLock { $0 = (s, total) }
     }
 
-    /// Blocks until finished.
-    public func run(folders: [String]) -> SimilarReport {
+    /// `run` returns nil soon after: files being read at that moment are finished first.
+    public func cancel() {
+        cancelled.store(true, ordering: .relaxed)
+        scanner.withLock { $0?.cancel() }
+    }
+
+    private var isCancelled: Bool { cancelled.load(ordering: .relaxed) }
+
+    /// Blocks until finished. Returns nil if cancelled.
+    public func run(folders: [String]) -> SimilarReport? {
         var report = SimilarReport()
 
         var start = Date()
@@ -267,7 +279,10 @@ public final class SimilarFinder: @unchecked Sendable {
         var found: [MediaFile] = []
         var seen: Set<FileKey> = []
         for folder in folders {
-            guard let result = DiskScanner(path: folder).run() else { continue }
+            let s = DiskScanner(path: folder)
+            scanner.withLock { $0 = s }
+            // Checked after storing it, so a cancel can't slip in between.
+            guard !isCancelled, let result = s.run() else { return nil }
             report.unreadableFolders += result.unreadableCount
             collect(result, into: &found, seen: &seen, report: &report)
         }
@@ -275,20 +290,24 @@ public final class SimilarFinder: @unchecked Sendable {
 
         start = Date()
         let photos = readHashes(found, report: &report)
+        if isCancelled { return nil }
         report.compared = photos.count
         report.hashTime = Date().timeIntervalSince(start)
 
         start = Date()
         let candidates = filesWithMatch(photos)
+        if isCancelled { return nil }
         report.candidates = candidates.count
         report.compareTime = Date().timeIntervalSince(start)
 
         start = Date()
         let useVision = options.useVision && options.kind == .photos
         let prints = useVision ? featurePrints(candidates) : [:]
+        if isCancelled { return nil }
         if useVision { report.visionFailures = candidates.count - prints.count }
         let limit = options.maxVisionDistance
         report.groups = SimilarFinder.group(candidates, maxHashDistance: Double(options.maxHashDistance)) { a, b in
+            if isCancelled { return Verdict(accepted: false) }
             let pa = candidates[a], pb = candidates[b]
             if pa.bytes == pb.bytes, FileManager.default.contentsEqual(atPath: pa.path, andPath: pb.path) {
                 return Verdict(accepted: true, identical: true)
@@ -300,7 +319,7 @@ public final class SimilarFinder: @unchecked Sendable {
             return Verdict(accepted: distance <= limit, visionDistance: distance)
         }
         report.confirmTime = Date().timeIntervalSince(start)
-        return report
+        return isCancelled ? nil : report
     }
 
     // MARK: - Finding files
@@ -580,6 +599,7 @@ public final class SimilarFinder: @unchecked Sendable {
     }
 
     /// Runs `body` for 0..<count on several threads. Counts progress in `done`.
+    /// After a cancel, results are missing and the caller has to drop them.
     private func parallelMap<T>(_ count: Int, _ body: @escaping @Sendable (Int) -> T) -> [T] {
         let results = Results<T>(count: count)
         let next = Results<Int>(count: 1)
@@ -588,7 +608,7 @@ public final class SimilarFinder: @unchecked Sendable {
         for _ in 0..<max(1, min(options.effectiveThreads, count)) {
             group.enter()
             let t = Thread { [self] in
-                while true {
+                while !self.isCancelled {
                     next.lock.lock()
                     let i = next.items[0]!
                     next.items[0] = i + 1
@@ -609,6 +629,6 @@ public final class SimilarFinder: @unchecked Sendable {
             t.start()
         }
         group.wait()
-        return results.items.map { $0! }
+        return results.items.compactMap { $0 }
     }
 }
