@@ -145,7 +145,7 @@ private func printSkipped(_ files: [SkippedFile], title: String) {
 private func printFile(_ p: MediaFile, tag: String, note: String) {
     let library = p.inPhotosLibrary ? "  [Photos library: delete it in Photos]" : ""
     let length = p.duration > 0 ? pad(clock(p.duration), 9) + " " : ""
-    print("  \(tag) \(pad(p.width > 0 ? "\(p.width)x\(p.height)" : "", 11)) \(pad(fmt(p.bytes), 9))"
+    print("  \(tag) \(pad(p.width > 0 ? "\(p.width)x\(p.height)" : "", 11)) \(pad(fmt(p.allocated), 9))"
           + " \(length) \(Paths.withoutDataVolume(p.path))\(note)\(library)")
 }
 

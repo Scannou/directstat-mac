@@ -92,7 +92,8 @@ final class SimilarMediaTests: XCTestCase {
         XCTAssertEqual(group.copies.filter(\.identical).count, 1)
         let inLibrary = group.copies.filter(\.file.inPhotosLibrary)
         XCTAssertEqual(inLibrary.map { ($0.file.path as NSString).lastPathComponent }, ["x.jpg"])
-        let outside = group.copies.filter { !$0.file.inPhotosLibrary }
+        // The exact copy is a clone: it shares its data with the original.
+        let outside = group.copies.filter { !$0.file.inPhotosLibrary && !$0.identical }
         XCTAssertEqual(group.reclaimable, outside.reduce(0) { $0 + $1.file.allocated })
     }
 

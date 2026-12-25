@@ -18,9 +18,9 @@ public struct SimilarReview: Sendable {
 
         /// Same bytes as the first file, which is the one shown as best.
         public func isIdenticalToBest(_ item: Item) -> Bool { item.exact && items.first?.exact == true }
-        /// Space taken by everything but the best file.
+        /// Space that deleting everything but the best file frees.
         public var extraBytes: Int64 {
-            items.dropFirst().reduce(0) { $0 + ($1.file.inPhotosLibrary ? 0 : $1.file.allocated) }
+            DiskSharing.freedBytes(deleting: items.dropFirst().lazy.map(\.file).filter { !$0.inPhotosLibrary })
         }
     }
 
@@ -35,10 +35,9 @@ public struct SimilarReview: Sendable {
         }
     }
 
+    /// Space that deleting the ticked files frees.
     public var tickedBytes: Int64 {
-        groups.reduce(0) { sum, g in
-            sum + g.items.reduce(0) { $0 + (ticked.contains($1.id) ? $1.file.allocated : 0) }
-        }
+        DiskSharing.freedBytes(deleting: groups.lazy.flatMap(\.items).filter { ticked.contains($0.id) }.map(\.file))
     }
 
     public func isTicked(_ item: Item) -> Bool { ticked.contains(item.id) }

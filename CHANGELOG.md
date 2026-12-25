@@ -15,12 +15,20 @@ page only.
 - Similar photos and videos: "Identical Only" finds just byte-for-byte copies.
   It is usually much faster, and also covers video formats macOS can't play. On the
   command line: `directstat-cli similar --identical`.
+- Similar photos and videos: click a preview, or press Space, to compare the files
+  of a group side by side. The arrow keys move between groups.
 - "Remove All" clears the list of folders to compare.
 
 ### Changed
 
-- Similar photos and videos: results use the whole width. The files of a group
-  are listed under each other, with room for long names and locations.
+- Similar photos and videos: results are a compact list with aligned columns.
+  Locations start at the searched folder.
+
+### Fixed
+
+- Similar photos and videos: copies that share their data on disk, such as those
+  made with Finder's Duplicate, no longer count as space you can free. All sizes
+  are now the size on disk.
 
 ## [0.3.0] - 2026-12-25
 

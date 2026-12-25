@@ -78,7 +78,7 @@ final class AppModel: ObservableObject {
         refreshSystemState()
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             let key = event.keyCode, flags = event.modifierFlags
-            let handled = MainActor.assumeIsolated { self?.handleDeleteKey(key, flags) ?? false }
+            let handled = MainActor.assumeIsolated { self?.handleKey(key, flags) ?? false }
             return handled ? nil : event
         }
         NotificationCenter.default.addObserver(
@@ -128,6 +128,9 @@ final class AppModel: ObservableObject {
         switch screen {
         case .start: return "DirectStat"
         case .similarSetup: return name(of: .similar)
+        case .results(.similar):
+            guard let i = similar.comparedIndex else { return name(of: .similar) }
+            return "Compare group \(Fmt.count(i + 1)) of \(Fmt.count(similar.review.groups.count))"
         case .scanning(let t), .results(let t): return name(of: t)
         }
     }
@@ -136,7 +139,11 @@ final class AppModel: ObservableObject {
         switch screen {
         case .start, .similarSetup: return ""
         case .scanning: return "Scanning…"
-        case .results(.similar): return similar.finishedAt.map { "Scanned at \(Fmt.time($0))" } ?? ""
+        case .results(.similar):
+            if let g = similar.comparedGroup { return "\(Fmt.count(g.items.count)) files, \(g.extraText)" }
+            return similar.finishedAt.map {
+                "Scanned at \(Fmt.time($0)), \(Fmt.count(similar.report.compared)) \(similar.searched.media.name()) compared"
+            } ?? ""
         case .results:
             return shown.map { "\(Fmt.bytes($0.result.root.size)), scanned at \(Fmt.time($0.finishedAt))" } ?? ""
         }
@@ -145,6 +152,7 @@ final class AppModel: ObservableObject {
     // MARK: Screens
 
     var isScanning: Bool { if case .scanning = screen { return true } else { return false } }
+    var isComparing: Bool { screen == .results(.similar) && similar.comparing != nil }
     var isShowingResults: Bool { if case .results = screen { return true } else { return false } }
 
     /// One scan at a time, and none while files are being deleted.
@@ -156,13 +164,18 @@ final class AppModel: ObservableObject {
         // Menu commands act on the selection, so it must not outlive its screen.
         selection = nil
         zoomRoot = nil
-        MainWindow.keepingFrame { screen = next }
+        similar.selected = nil
+        MainWindow.keepingFrame {
+            similar.stopComparing()
+            screen = next
+        }
     }
 
-    /// Always leads to the start screen. Stops a running scan and drops what it
+    /// Leads to the start screen, or from a comparison to its list. Stops a running scan and drops what it
     /// found so far; earlier finished results are kept.
     func goBack() {
         guard screen != .start, !MainWindow.hasSheet else { return }
+        if isComparing { similar.stopComparing(); return }
         stopScan()
         refreshSystemState()
         go(.start)
@@ -289,17 +302,17 @@ final class AppModel: ObservableObject {
         selection = primary ?? items.last
     }
 
-    /// The Delete key (or forward delete) moves the selection to the Trash.
-    /// With modifiers it is left to the menu shortcuts (⌘⌫, ⌥⌘⌫).
-    private func handleDeleteKey(_ key: UInt16, _ flags: NSEvent.ModifierFlags) -> Bool {
-        let deleteKeys: Set<UInt16> = [51, 117]  // delete, forward delete
+    /// Keys without modifiers. The rest is left to the menu shortcuts.
+    private func handleKey(_ key: UInt16, _ flags: NSEvent.ModifierFlags) -> Bool {
         // Only in the main window, not in an alert, panel or sheet.
-        guard deleteKeys.contains(key),
-              flags.intersection([.command, .option, .control, .shift]).isEmpty,
+        guard flags.intersection([.command, .option, .control, .shift]).isEmpty,
               NSApp.modalWindow == nil,
               let window = NSApp.keyWindow, window === MainWindow.window, window.attachedSheet == nil,
-              !(window.firstResponder is NSText),
-              canDelete(selectedItems) else { return false }
+              !(window.firstResponder is NSText) else { return false }
+        if screen == .results(.similar) { return similar.handleKey(key) }
+        // The Delete key (or forward delete) moves the selection to the Trash.
+        let deleteKeys: Set<UInt16> = [51, 117]
+        guard deleteKeys.contains(key), canDelete(selectedItems) else { return false }
         delete(selectedItems, permanently: false)
         return true
     }

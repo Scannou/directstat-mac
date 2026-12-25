@@ -25,6 +25,8 @@ public struct MediaFile: Sendable {
     /// One perceptual hash for a photo, one per sampled frame for a video.
     /// Nil for an almost blank frame.
     public var hashes: [UInt64?]
+    /// Only looked up for files that end up in a group.
+    public var sharing: DiskSharing?
 
     public init(path: String, bytes: Int64 = 0, allocated: Int64 = 0, modTime: Int = 0,
                 inPhotosLibrary: Bool = false, width: Int = 0, height: Int = 0,
@@ -179,7 +181,7 @@ public struct SimilarOptions: Sendable {
 
 /// A lower-ranked copy of the best file in its group.
 public struct SimilarCopy: Sendable {
-    public let file: MediaFile
+    public internal(set) var file: MediaFile
     /// Byte-for-byte the same file as the best one.
     public let identical: Bool
     /// See `SimilarOptions.maxHashDistance`.
@@ -189,15 +191,11 @@ public struct SimilarCopy: Sendable {
 }
 
 public struct SimilarGroup: Sendable {
-    public let best: MediaFile
-    public let copies: [SimilarCopy]
-    /// Space the copies take, without those that belong to a Photos library.
+    public internal(set) var best: MediaFile
+    public internal(set) var copies: [SimilarCopy]
+    /// Space that deleting the copies frees, without those that belong to a Photos library.
     public var reclaimable: Int64 {
-        copies.reduce(0) { $0 + ($1.file.inPhotosLibrary ? 0 : $1.file.allocated) }
-    }
-
-    static func byReclaimable(_ a: SimilarGroup, _ b: SimilarGroup) -> Bool {
-        a.reclaimable != b.reclaimable ? a.reclaimable > b.reclaimable : a.best.path < b.best.path
+        DiskSharing.freedBytes(deleting: copies.lazy.map(\.file).filter { !$0.inPhotosLibrary })
     }
 }
 
@@ -323,7 +321,17 @@ public final class SimilarFinder: @unchecked Sendable {
             }
             if isCancelled { return nil }
         }
-        report.groups.sort(by: SimilarGroup.byReclaimable)
+        for i in report.groups.indices {
+            report.groups[i].best.sharing = DiskSharing(path: report.groups[i].best.path)
+            for j in report.groups[i].copies.indices {
+                report.groups[i].copies[j].file.sharing = DiskSharing(path: report.groups[i].copies[j].file.path)
+            }
+        }
+        // Not in the comparison, which would count it again and again.
+        let sizes = report.groups.map(\.reclaimable)
+        report.groups = report.groups.indices.sorted {
+            sizes[$0] != sizes[$1] ? sizes[$0] > sizes[$1] : report.groups[$0].best.path < report.groups[$1].best.path
+        }.map { report.groups[$0] }
         return report
     }
 
@@ -804,7 +812,7 @@ public final class SimilarFinder: @unchecked Sendable {
             }
             if !copies.isEmpty { groups.append(SimilarGroup(best: photos[i], copies: copies)) }
         }
-        return groups.sorted(by: SimilarGroup.byReclaimable)
+        return groups
     }
 
     // MARK: - Threads

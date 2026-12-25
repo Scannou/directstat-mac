@@ -51,6 +51,14 @@ final class SimilarModel: ObservableObject {
     private(set) var searchedFolders: [String] = []
     private(set) var searched = Query()
     @Published private(set) var isTrashing = false
+    /// Why files couldn't be moved to the Trash the last time, by path.
+    @Published private(set) var failures: [String: String] = [:]
+    private var folderNames: [String: String] = [:]
+
+    /// Path of the row the keyboard acts on.
+    @Published var selected: String?
+    /// ID of the group shown side by side. Nil shows the list.
+    @Published private(set) var comparing: Int?
 
     private var finder: SimilarFinder?
     private var timer: Timer?
@@ -111,12 +119,17 @@ final class SimilarModel: ObservableObject {
         // Its own thread: the search blocks until it is done.
         let thread = Thread {
             let report = f.run(folders: folders)
+            let names = Paths.shortNames(folders.map { DiskScanner.resolveRoot($0).path })
             DispatchQueue.main.async {
                 guard self.finder === f, let report else { return }
                 self.cancel()
                 self.report = report
                 self.review = SimilarReview(groups: report.groups)
                 self.searchedFolders = folders
+                self.folderNames = names
+                self.failures = [:]
+                self.selected = nil
+                self.comparing = nil
                 self.searched = query
                 self.finishedAt = Date()
                 finished()
@@ -139,6 +152,58 @@ final class SimilarModel: ObservableObject {
     func setTicked(_ on: Bool, _ item: SimilarReview.Item, in group: SimilarReview.Group) {
         guard !isTrashing else { return }
         review.setTicked(on, item, in: group)
+    }
+
+    // MARK: Compare
+
+    var comparedGroup: SimilarReview.Group? { review.groups.first { $0.id == comparing } }
+    var comparedIndex: Int? { review.groups.firstIndex { $0.id == comparing } }
+
+    func compare(_ group: SimilarReview.Group) { MainWindow.keepingFrame { comparing = group.id } }
+    func stopComparing() { MainWindow.keepingFrame { comparing = nil } }
+
+    /// Goes to another group; after the last one comes the first.
+    func compareNext(_ step: Int) {
+        guard let i = comparedIndex, !isTrashing else { return }
+        let count = review.groups.count
+        comparing = review.groups[(i + step + count) % count].id
+    }
+
+    /// Arrows and Space in the list, arrows and Esc in the comparison.
+    func handleKey(_ key: UInt16) -> Bool {
+        guard !isTrashing else { return false }
+        if comparing != nil {
+            switch key {
+            case 123: compareNext(-1)
+            case 124: compareNext(1)
+            case 53: stopComparing()
+            default: return false
+            }
+            return true
+        }
+        let rows = review.groups.flatMap { g in g.items.map { (id: $0.id, group: g) } }
+        let row = rows.firstIndex { $0.id == selected }
+        switch key {
+        case 125: selected = rows.isEmpty ? nil : rows[min((row ?? -1) + 1, rows.count - 1)].id
+        case 126: selected = rows.isEmpty ? nil : rows[max((row ?? 1) - 1, 0)].id
+        case 49:
+            guard let row else { return false }
+            compare(rows[row].group)
+        case 48:
+            // Tab moves on to the buttons, where Space has to press them.
+            selected = nil
+            return false
+        default: return false
+        }
+        return true
+    }
+
+    // MARK: Files
+
+    /// The folder a file is in, as seen from the searched one.
+    func shortFolder(of file: MediaFile) -> String {
+        let folder = (file.path as NSString).deletingLastPathComponent
+        return Paths.short(folder, in: folderNames) ?? Paths.display(folder)
     }
 
     func tickIdentical() { review.tickIdentical() }
@@ -170,7 +235,9 @@ final class SimilarModel: ObservableObject {
         let shown = 8
         var list = files.prefix(shown).map { Paths.display($0.path) }
         if files.count > shown { list.append("…and \(files.count - shown) more") }
-        alert.informativeText = "\(Fmt.bytes(review.tickedBytes)). The space is freed when you empty the Trash. "
+        alert.informativeText = (review.tickedBytes == 0
+            ? "These files share their data with others on the disk, so this frees almost no space. "
+            : "\(Fmt.bytes(review.tickedBytes)). The space is freed when you empty the Trash. ")
             + "At least one file of every group stays.\n\n" + warning + list.joined(separator: "\n")
         alert.addButton(withTitle: "Move to Trash")
         alert.addButton(withTitle: "Cancel")
@@ -181,6 +248,7 @@ final class SimilarModel: ObservableObject {
 
     private func run(_ jobs: [TrashJob]) {
         isTrashing = true
+        failures = [:]
         Task.detached(priority: .userInitiated) {
             var trashed: Set<String> = [], failures: [SkippedFile] = []
             for job in jobs {
@@ -191,7 +259,14 @@ final class SimilarModel: ObservableObject {
             let gone = trashed, failed = failures
             await MainActor.run {
                 self.isTrashing = false
+                let index = self.comparedIndex
                 self.review.remove(gone)
+                self.failures = Dictionary(failed.map { ($0.path, $0.reason) }, uniquingKeysWith: { a, _ in a })
+                if let index, self.comparedIndex == nil {
+                    // Nothing left to compare in this group: on to the next one.
+                    let groups = self.review.groups
+                    MainWindow.keepingFrame { self.comparing = groups.isEmpty ? nil : groups[min(index, groups.count - 1)].id }
+                }
                 guard !failed.isEmpty else { return }
                 let a = NSAlert()
                 a.messageText = failed.count == 1 ? "Couldn't move 1 file to the Trash"
@@ -340,34 +415,25 @@ struct SimilarSetup: View {
 
 // MARK: - Results
 
+/// The list, or one of its groups side by side.
 struct SimilarResults: View {
     @EnvironmentObject var model: SimilarModel
-    @State private var showSkipped = false
 
     var body: some View {
         VStack(spacing: 0) {
-            header.padding(10)
-            Divider()
-            if model.review.groups.isEmpty {
-                Text(model.report.groups.isEmpty ? "No \(model.searched.adjective) \(model.searched.media.name(or: true)) found." : "No more groups to review.")
-                    .foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
-                ScrollView {
-                    // The rows sit directly in the lazy stack, so a group with
-                    // hundreds of files doesn't load all its previews at once.
-                    LazyVStack(alignment: .leading, spacing: 0) {
-                        ForEach(model.review.groups) { group in
-                            GroupHeader(group: group)
-                            ForEach(group.items) { FileRow(group: group, item: $0) }
-                        }
-                    }
-                    .padding(.horizontal, 14)
-                    .padding(.bottom, 14)
-                }
+            ZStack {
+                // Stays in place under the comparison, so going back finds the
+                // list where it was.
+                let comparing = model.comparedGroup
+                SimilarList()
+                    .opacity(comparing == nil ? 1 : 0)
+                    .disabled(comparing != nil)
+                    .accessibilityHidden(comparing != nil)
+                if let comparing { CompareView(group: comparing).id(comparing.id) }
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
             Divider()
-            footer.padding(10).background(.bar)
+            footer.padding(.horizontal, 12).frame(height: 44).background(.bar)
         }
         .disabled(model.isTrashing)
         .overlay {
@@ -382,50 +448,115 @@ struct SimilarResults: View {
         }
     }
 
-    private var header: some View {
-        HStack(spacing: 14) {
-            let groups = model.review.groups
-            let extra = groups.reduce(0) { $0 + $1.items.count - 1 }
-            Text("\(Fmt.count(groups.count)) groups · \(Fmt.count(extra)) extra copies · \(Fmt.bytes(groups.reduce(0) { $0 + $1.extraBytes }))")
-                .bold()
-            Text("\(Fmt.count(model.report.compared)) \(model.searched.media.name()) compared").foregroundStyle(.secondary)
-            if skippedCount > 0 {
-                Button("\(Fmt.count(skippedCount)) skipped") { showSkipped = true }
-                    .buttonStyle(.link)
-                    .popover(isPresented: $showSkipped) { SkippedList(report: model.report) }
+    private var footer: some View {
+        HStack(spacing: 8) {
+            if model.comparing == nil {
+                Button("Tick Identical") { model.tickIdentical() }
+                    .help("Ticks only files that are the same byte for byte as one that stays")
+                    .disabled(model.review.groups.isEmpty)
+                if !model.searched.identicalOnly {
+                    Button("Tick Similar") { model.tickSimilar() }
+                        .help("Ticks files that only look like the best one. Check them: burst shots can match too")
+                        .disabled(model.review.groups.isEmpty)
+                }
+                Button("Untick All") { model.untickAll() }
+                    .disabled(model.review.ticked.isEmpty)
             }
             Spacer()
+            let ticked = model.review.ticked.count
+            Text(ticked == 0 ? "0 ticked" : "\(Fmt.count(ticked)) ticked (\(Fmt.bytes(model.review.tickedBytes)))")
+                .monospacedDigit()
+                .help("Space that emptying the Trash will free. Copies that share their data with a file that stays free nothing")
+            Button("Move to Trash…") { model.trashTicked() }
+                .buttonStyle(.borderedProminent)
+                .disabled(model.review.ticked.isEmpty)
         }
+    }
+}
+
+/// Widths shared by the column titles and the rows.
+private enum Column {
+    static let dimensions: CGFloat = 92, size: CGFloat = 66, match: CGFloat = 66
+    static let finder: CGFloat = 28, trash: CGFloat = 40
+    static let spacing: CGFloat = 12
+    /// From the window's edge to the first and last column.
+    static let margin: CGFloat = 22
+}
+
+private struct SimilarList: View {
+    @EnvironmentObject var model: SimilarModel
+    @State private var showSkipped = false
+    /// Without the scroll bar, so the titles line up with the rows.
+    @State private var listWidth: CGFloat?
+
+    var body: some View {
+        VStack(spacing: 0) {
+            titles
+            Divider()
+            if model.review.groups.isEmpty {
+                Text(model.report.groups.isEmpty ? "No \(model.searched.adjective) \(model.searched.media.name(or: true)) found." : "No more groups to review.")
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        // The rows sit directly in the lazy stack, so a group with
+                        // hundreds of files doesn't load all its previews at once.
+                        LazyVStack(alignment: .leading, spacing: 0) {
+                            ForEach(model.review.groups) { group in
+                                GroupHeader(group: group)
+                                ForEach(group.items) { FileRow(group: group, item: $0).id($0.id) }
+                            }
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.bottom, 14)
+                        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { listWidth = $0 }
+                    }
+                    .onChange(of: model.selected) { _, row in
+                        if let row { proxy.scrollTo(row) }
+                    }
+                }
+            }
+        }
+    }
+
+    private var titles: some View {
+        HStack(spacing: Column.spacing) {
+            let groups = model.review.groups
+            let extra = groups.reduce(0) { $0 + $1.items.count - 1 }
+            HStack(spacing: 14) {
+                Text("\(Fmt.count(groups.count)) groups, \(Fmt.count(extra)) extra copies, \(Fmt.bytes(groups.reduce(0) { $0 + $1.extraBytes }))")
+                    .font(.system(size: 13, weight: .semibold)).foregroundStyle(.primary)
+                    .help("Space that deleting the extra copies frees. Copies that share their data with another file aren't counted")
+                if skippedCount > 0 {
+                    Button("\(Fmt.count(skippedCount)) skipped") { showSkipped = true }
+                        .buttonStyle(.link)
+                        .popover(isPresented: $showSkipped) { SkippedList(report: model.report) }
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            if !groups.isEmpty {
+                Text("Dimensions").frame(width: Column.dimensions, alignment: .trailing)
+                Text("Size").frame(width: Column.size, alignment: .trailing).help("Size on disk")
+                Text("Match").frame(width: Column.match, alignment: .leading).padding(.leading, 8)
+                Color.clear.frame(width: Column.finder, height: 1)
+                Text("Trash").frame(width: Column.trash)
+            }
+        }
+        .font(.system(size: 12))
+        .foregroundStyle(.secondary)
+        .monospacedDigit()
         .lineLimit(1)
+        .padding(.horizontal, Column.margin)
+        .frame(width: model.review.groups.isEmpty ? nil : listWidth)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .frame(height: 34)
     }
 
     private var skippedCount: Int {
         let r = model.report
         return r.unreadable.count + r.unsupported.count + r.notDownloaded + r.tooSmall + r.blank
             + r.unreadableFolders + r.visionFailures
-    }
-
-    private var footer: some View {
-        HStack(spacing: 12) {
-            Button("Tick Identical Copies") { model.tickIdentical() }
-                .help("Ticks only files that are the same byte for byte as one that stays")
-                .disabled(model.review.groups.isEmpty)
-            if !model.searched.identicalOnly {
-                Button("Tick Similar Copies") { model.tickSimilar() }
-                    .help("Ticks files that only look like the best one. Check them: burst shots can match too")
-                    .disabled(model.review.groups.isEmpty)
-            }
-            Button("Untick All") { model.untickAll() }
-                .disabled(model.review.ticked.isEmpty)
-            Spacer()
-            if !model.review.ticked.isEmpty {
-                Text("\(Fmt.count(model.review.ticked.count)) ticked (\(Fmt.bytes(model.review.tickedBytes)))")
-                    .monospacedDigit()
-            }
-            Button("Move to Trash…") { model.trashTicked() }
-                .buttonStyle(.borderedProminent)
-                .disabled(model.review.ticked.isEmpty)
-        }
     }
 }
 
@@ -473,142 +604,268 @@ private struct GroupHeader: View {
 
     var body: some View {
         HStack(alignment: .firstTextBaseline, spacing: 8) {
-            Text("\(group.items.count) files").font(.headline)
-            Text("\(Fmt.bytes(group.extraBytes)) in extra copies").foregroundStyle(.secondary).monospacedDigit()
+            Text("\(group.items.count) files").fontWeight(.semibold)
+            Text(group.extraText).foregroundStyle(.secondary).monospacedDigit()
         }
-        .padding(.top, 18)
-        .padding(.bottom, 8)
-        .padding(.leading, 2)
+        .font(.system(size: 12))
+        .padding(.top, 11)
+        .padding(.bottom, 5)
+        .padding(.leading, 10)
     }
 }
 
-/// One file across the whole width. The files of a group sit right under each
-/// other, which leaves room for long names and makes the previews easy to compare.
 private struct FileRow: View {
     @EnvironmentObject var model: SimilarModel
     let group: SimilarReview.Group
     let item: SimilarReview.Item
+
+    static let previewSize = CGSize(width: 66, height: 44)
 
     private var isFirst: Bool { item.id == group.items.first?.id }
     private var isLast: Bool { item.id == group.items.last?.id }
 
     var body: some View {
         let file = item.file
-        let ticked = model.review.isTicked(item)
-        HStack(spacing: 16) {
-            Thumbnail(path: file.path)
-                .frame(width: Thumbnail.size.width, height: Thumbnail.size.height)
-                .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 6))
-                .contentShape(Rectangle())
-                .onTapGesture(count: 2) { model.open(file) }
-                .help("Double-click to open")
-            VStack(alignment: .leading, spacing: 5) {
-                Text((file.path as NSString).lastPathComponent)
-                    .font(.system(size: 14, weight: .medium))
-                    .lineLimit(2).truncationMode(.middle).help(Paths.withoutDataVolume(file.path))
-                Text(details).font(.callout).monospacedDigit()
-                Text(Paths.display((file.path as NSString).deletingLastPathComponent))
-                    .font(.callout).foregroundStyle(.secondary)
-                    .lineLimit(2).truncationMode(.middle).help(Paths.withoutDataVolume(file.path))
+        let path = Paths.withoutDataVolume(file.path)
+        HStack(spacing: Column.spacing) {
+            Button { model.compare(group) } label: {
+                Preview(path: file.path, side: 88, fillsWide: true)
+                    .frame(width: Self.previewSize.width, height: Self.previewSize.height)
+                    .background(Color(white: 0.11))
+                    .clipShape(RoundedRectangle(cornerRadius: 5))
+                    .contentShape(Rectangle())
             }
+            .buttonStyle(.plain)
+            .help("Compare the files of this group side by side")
+            .accessibilityLabel("Compare the group of \((path as NSString).lastPathComponent)")
+            VStack(alignment: .leading, spacing: 1) {
+                Text((path as NSString).lastPathComponent).font(.system(size: 14, weight: .medium))
+                if let failure = model.failures[item.id] {
+                    Text(failure).font(.system(size: 12)).foregroundStyle(.red)
+                } else {
+                    Text(model.shortFolder(of: file)).font(.system(size: 12)).foregroundStyle(.secondary)
+                }
+            }
+            .truncationMode(.middle)
+            .help(path)
             .frame(maxWidth: .infinity, alignment: .leading)
-            badge.frame(width: 64)
+            VStack(alignment: .trailing, spacing: 1) {
+                // Unknown for formats macOS can't read.
+                Text(file.dimensionsText ?? "–")
+                if let length = file.lengthText { Text(length).font(.system(size: 12)).foregroundStyle(.secondary) }
+            }
+            .frame(width: Column.dimensions, alignment: .trailing)
+            Text(Fmt.bytes(file.allocated)).frame(width: Column.size, alignment: .trailing)
+            MatchLabel(group: group, item: item).frame(width: Column.match, alignment: .leading).padding(.leading, 8)
             Button { model.reveal(file) } label: { Image(systemName: "folder") }
                 .buttonStyle(.borderless)
-                .help("Reveal in Finder")
-                .accessibilityLabel("Reveal in Finder")
-            trashToggle(ticked).frame(width: 74, alignment: .leading)
+                .help("Show in Finder")
+                .accessibilityLabel("Show \((path as NSString).lastPathComponent) in Finder")
+                .frame(width: Column.finder)
+            TrashTick(group: group, item: item, title: "").frame(width: Column.trash)
         }
-        .padding(8)
-        .padding(.trailing, 6)
+        .lineLimit(1)
+        .monospacedDigit()
+        .padding(.vertical, 5)
+        .padding(.horizontal, 10)
         .background {
-            let shape = UnevenRoundedRectangle(
-                topLeadingRadius: isFirst ? 12 : 0, bottomLeadingRadius: isLast ? 12 : 0,
-                bottomTrailingRadius: isLast ? 12 : 0, topTrailingRadius: isFirst ? 12 : 0)
             shape.fill(.quaternary.opacity(0.5))
-            if ticked { shape.fill(Color.red.opacity(0.14)) }
+            if model.review.isTicked(item) { shape.fill(Color.red.opacity(0.14)) }
         }
-        .overlay(alignment: .top) {
-            if !isFirst { Divider().padding(.leading, Thumbnail.size.width + 24) }
-        }
+        .overlay(alignment: .top) { if !isFirst { Divider() } }
+        .overlay { if model.selected == item.id { shape.strokeBorder(Color.accentColor, lineWidth: 2) } }
         .contentShape(Rectangle())
-        .contextMenu {
-            Button("Open") { model.open(file) }
-            Button("Reveal in Finder") { model.reveal(file) }
-            Button("Copy Path") { model.copyPath(file) }
-        }
+        .onTapGesture { model.selected = item.id }
+        .fileMenu(file, model)
     }
 
-    @ViewBuilder
-    private func trashToggle(_ ticked: Bool) -> some View {
-        if item.file.inPhotosLibrary {
-            Text("In Photos library").font(.caption).foregroundStyle(.secondary)
-                .help("Delete it in the Photos app. Removing it here would damage the library.")
-        } else {
-            let canTick = ticked || model.review.canTick(item, in: group)
-            Toggle("Trash", isOn: Binding(
-                get: { model.review.isTicked(item) },
-                set: { model.setTicked($0, item, in: group) }))
-                .toggleStyle(.checkbox)
-                .disabled(!canTick)
-                .help(canTick ? "Tick to move this file to the Trash" : "At least one file of the group has to stay")
-        }
-    }
-
-    private var details: String {
-        let f = item.file
-        var parts = [Fmt.bytes(f.bytes)]
-        // Unknown for formats macOS can't read.
-        if f.width > 0 { parts.insert("\(f.width) × \(f.height)", at: 0) }
-        if f.duration > 0 {
-            parts.append(Duration.seconds(f.duration).formatted(.time(pattern: f.duration >= 3600 ? .hourMinuteSecond : .minuteSecond)))
-        }
-        return parts.joined(separator: " · ")
-    }
-
-    private var badge: some View {
-        let (text, color): (String, Color) =
-            isFirst ? ("Best", .blue)
-            : group.isIdenticalToBest(item) ? ("Identical", .green) : ("Similar", .orange)
-        return Text(text)
-            .font(.caption2.bold())
-            .padding(.horizontal, 6).padding(.vertical, 2)
-            .background(color.opacity(0.18), in: Capsule())
-            .foregroundStyle(color)
+    private var shape: UnevenRoundedRectangle {
+        UnevenRoundedRectangle(topLeadingRadius: isFirst ? 10 : 0, bottomLeadingRadius: isLast ? 10 : 0,
+                               bottomTrailingRadius: isLast ? 10 : 0, topTrailingRadius: isFirst ? 10 : 0)
     }
 }
 
-private struct Thumbnail: View {
-    static let size = CGSize(width: 200, height: 130)
+// MARK: - Compare
+
+/// The files of one group next to each other, all at the same size.
+private struct CompareView: View {
+    let group: SimilarReview.Group
+
+    var body: some View {
+        GeometryReader { geo in
+            let spacing: CGFloat = 12, count = CGFloat(group.items.count)
+            // Large groups scroll sideways instead of shrinking the pictures.
+            let width = max(300, (geo.size.width - 32 - spacing * (count - 1)) / count)
+            ScrollView(.horizontal) {
+                LazyHStack(spacing: spacing) {
+                    ForEach(group.items) { CompareCard(group: group, item: $0).frame(width: width) }
+                }
+                .padding(16)
+                .frame(height: geo.size.height)
+            }
+            .scrollBounceBehavior(.basedOnSize)
+        }
+    }
+}
+
+private struct CompareCard: View {
+    @EnvironmentObject var model: SimilarModel
+    let group: SimilarReview.Group
+    let item: SimilarReview.Item
+
+    var body: some View {
+        let file = item.file
+        let path = Paths.withoutDataVolume(file.path)
+        VStack(spacing: 0) {
+            Preview(path: file.path, side: 1000, fillsWide: false)
+                .padding(12)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(Color(white: 0.11))
+                .contentShape(Rectangle())
+                .onTapGesture(count: 2) { model.open(file) }
+                .help("Double-click to open")
+            VStack(alignment: .leading, spacing: 4) {
+                Text((path as NSString).lastPathComponent).font(.system(size: 14, weight: .semibold)).lineLimit(3)
+                if let failure = model.failures[item.id] {
+                    Text(failure).font(.system(size: 12)).foregroundStyle(.red).lineLimit(2)
+                } else {
+                    Text(model.shortFolder(of: file)).font(.system(size: 12)).foregroundStyle(.secondary).lineLimit(2)
+                }
+                Spacer(minLength: 4)
+                HStack(spacing: 8) {
+                    MatchLabel(group: group, item: item)
+                    Text([file.dimensionsText, Fmt.bytes(file.allocated), file.lengthText].compactMap { $0 }.joined(separator: ", "))
+                        .monospacedDigit()
+                        .minimumScaleFactor(0.75)
+                    Spacer(minLength: 0)
+                    TrashTick(group: group, item: item, title: "Trash")
+                }
+                .lineLimit(1)
+            }
+            .truncationMode(.middle)
+            .help(path)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 14).padding(.top, 12).padding(.bottom, 14)
+            .frame(height: 150)
+            .background {
+                Rectangle().fill(.quaternary.opacity(0.5))
+                if model.review.isTicked(item) { Color.red.opacity(0.14) }
+            }
+        }
+        .clipShape(RoundedRectangle(cornerRadius: 12))
+        .fileMenu(file, model)
+    }
+}
+
+// MARK: - Shared by both
+
+private struct MatchLabel: View {
+    let group: SimilarReview.Group
+    let item: SimilarReview.Item
+
+    var body: some View {
+        let (text, color): (String, Color) =
+            item.id == group.items.first?.id ? ("Best", .blue)
+            : group.isIdenticalToBest(item) ? ("Identical", .green) : ("Similar", .orange)
+        Text(text).fontWeight(.semibold).foregroundStyle(color)
+    }
+}
+
+/// The checkbox, or why there is none.
+private struct TrashTick: View {
+    @EnvironmentObject var model: SimilarModel
+    let group: SimilarReview.Group
+    let item: SimilarReview.Item
+    let title: String
+
+    var body: some View {
+        if item.file.inPhotosLibrary {
+            note("Photos", "In a Photos library. Delete it in the Photos app: removing it here would damage the library")
+        } else if model.review.isTicked(item) || model.review.canTick(item, in: group) {
+            Toggle(title, isOn: Binding(
+                get: { model.review.isTicked(item) },
+                set: { model.setTicked($0, item, in: group) }))
+                .toggleStyle(.checkbox)
+                .help("Tick to move this file to the Trash")
+                .accessibilityLabel("Trash \((item.file.path as NSString).lastPathComponent)")
+        } else {
+            note("Kept", "At least one copy in each group stays")
+        }
+    }
+
+    private func note(_ text: String, _ help: String) -> some View {
+        Text(text).font(.system(size: 12)).foregroundStyle(.secondary).fixedSize().help(help)
+    }
+}
+
+private extension View {
+    @MainActor func fileMenu(_ file: MediaFile, _ model: SimilarModel) -> some View {
+        contextMenu {
+            Button("Open") { model.open(file) }
+            Button("Show in Finder") { model.reveal(file) }
+            Button("Copy Path") { model.copyPath(file) }
+        }
+    }
+}
+
+private extension MediaFile {
+    /// Nil for formats macOS can't read.
+    var dimensionsText: String? { width > 0 ? "\(width) × \(height)" : nil }
+    /// Nil for a photo.
+    var lengthText: String? {
+        guard duration > 0 else { return nil }
+        return Duration.seconds(duration).formatted(.time(pattern: duration >= 3600 ? .hourMinuteSecond : .minuteSecond))
+    }
+}
+
+extension SimilarReview.Group {
+    var extraText: String {
+        let extra = extraBytes
+        if extra == 0, items.dropFirst().contains(where: { $0.file.sharing != nil && !$0.file.inPhotosLibrary }) {
+            return "copies share their data, deleting them frees no space"
+        }
+        return "\(Fmt.bytes(extra)) in extra copies"
+    }
+}
+
+private struct Preview: View {
     let path: String
+    /// Longest side in points.
+    let side: CGFloat
+    /// Crop wide pictures to fill the frame. Tall ones are always shown whole.
+    let fillsWide: Bool
     @Environment(\.displayScale) private var scale
     @State private var image: NSImage?
     @State private var failed = false
 
-    private static let cache: NSCache<NSString, NSImage> = {
+    private static let small = cache(2000), large = cache(12)
+    private static func cache(_ limit: Int) -> NSCache<NSString, NSImage> {
         let c = NSCache<NSString, NSImage>()
-        c.countLimit = 400
+        c.countLimit = limit
         return c
-    }()
+    }
 
     var body: some View {
         ZStack {
             if let image {
-                Image(nsImage: image).resizable().scaledToFit()
+                let fills = fillsWide && image.size.width >= image.size.height
+                Image(nsImage: image).resizable().interpolation(.high)
+                    .aspectRatio(contentMode: fills ? .fill : .fit)
             } else if failed {
-                Image(systemName: "photo").font(.largeTitle).foregroundStyle(.secondary)
+                Image(systemName: "photo").font(fillsWide ? .body : .largeTitle).foregroundStyle(.gray)
             } else {
                 ProgressView().controlSize(.small)
             }
         }
         .task(id: path) {
-            if let cached = Self.cache.object(forKey: path as NSString) { image = cached; return }
+            let cache = fillsWide ? Self.small : Self.large
+            if let cached = cache.object(forKey: path as NSString) { image = cached; return }
             let request = QLThumbnailGenerator.Request(
-                fileAt: URL(fileURLWithPath: path), size: Self.size,
+                fileAt: URL(fileURLWithPath: path), size: CGSize(width: side, height: side),
                 scale: scale, representationTypes: .thumbnail)
             do {
                 let made = try await QLThumbnailGenerator.shared.generateBestRepresentation(for: request).nsImage
-                Self.cache.setObject(made, forKey: path as NSString)
+                cache.setObject(made, forKey: path as NSString)
                 image = made
             } catch {
                 if !Task.isCancelled { failed = true }

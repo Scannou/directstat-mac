@@ -63,6 +63,52 @@ final class SimilarReviewTests: XCTestCase {
         XCTAssertEqual(r.ticked, ["/a", "/c", "/e", "/f"])
     }
 
+    func testClonesFreeNothingWhileOneStays() {
+        func clone(_ path: String, id: UInt64, count: Int, privateBytes: Int64 = 0) -> MediaFile {
+            var f = file(path)
+            f.sharing = DiskSharing(clone: .init(device: 1, id: id), count: count, privateBytes: privateBytes)
+            return f
+        }
+        let a = clone("/a", id: 1, count: 2), b = clone("/b", id: 1, count: 2)
+        XCTAssertEqual(DiskSharing.freedBytes(deleting: [a]), 0)
+        XCTAssertEqual(DiskSharing.freedBytes(deleting: [a, b]), 10, "the shared data goes once, with the last one")
+        XCTAssertEqual(DiskSharing.freedBytes(deleting: [clone("/c", id: 2, count: 1, privateBytes: 4)]), 4)
+        XCTAssertEqual(DiskSharing.freedBytes(deleting: [file("/other disk")]), 10)
+
+        var r = SimilarReview(groups: [group(a, [(b, true), (file("/real copy"), true)])])
+        XCTAssertEqual(r.groups[0].extraBytes, 10)
+        r.tickIdentical()
+        XCTAssertEqual(r.ticked.count, 2)
+        XCTAssertEqual(r.tickedBytes, 10)
+    }
+
+    func testReadsSharingFromDisk() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("directstat-clone-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let a = dir.appendingPathComponent("a").path, b = dir.appendingPathComponent("b").path
+        try Data(repeating: 7, count: 100_000).write(to: URL(fileURLWithPath: a))
+        guard clonefile(a, b, 0) == 0 else { throw XCTSkip("the temporary folder's disk has no clones") }
+        try Data(repeating: 7, count: 100_000).write(to: dir.appendingPathComponent("c"))
+        let sa = try XCTUnwrap(DiskSharing(path: a)), sb = try XCTUnwrap(DiskSharing(path: b))
+        let sc = try XCTUnwrap(DiskSharing(path: dir.path + "/c"))
+        XCTAssertEqual(sa.clone, sb.clone)
+        XCTAssertEqual(sa.count, 2)
+        XCTAssertNotEqual(sa.clone, sc.clone)
+        XCTAssertEqual(sc.count, 1)
+    }
+
+    func testShortPaths() {
+        let names = Paths.shortNames(["/Volumes/A/Photos", "/Volumes/B/Photos", "/Users/x/Movies", "/Users/x/Movies/Old"])
+        XCTAssertEqual(names["/Volumes/A/Photos"], "A/Photos")
+        XCTAssertEqual(Paths.short("/Volumes/B/Photos/2024", in: names), "B/Photos/2024")
+        XCTAssertEqual(Paths.short("/Users/x/Movies", in: names), "Movies")
+        XCTAssertEqual(Paths.short("/Users/x/Movies/Old/a", in: names), "Old/a")
+        XCTAssertNil(Paths.short("/Users/x/Movies2", in: names))
+        XCTAssertEqual(Paths.short("/Users/x", in: Paths.shortNames(["/"])), "/Users/x")
+        XCTAssertEqual(Paths.short("/Users/x/a", in: Paths.shortNames(["/Users/x"], home: "/Users/x")), "~/a")
+    }
+
     func testRemoveDropsFinishedGroups() {
         var r = SimilarReview(groups: [
             group(file("/a"), [(file("/b"), true), (file("/c"), false)]),
