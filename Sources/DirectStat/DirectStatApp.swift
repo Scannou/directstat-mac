@@ -5,6 +5,7 @@ import SwiftUI
 struct DirectStatApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
     @StateObject private var model = AppModel()
+    @AppStorage(Notifier.key) private var notifies = true
 
     var body: some Scene {
         Window("DirectStat", id: "main") {
@@ -14,6 +15,10 @@ struct DirectStatApp: App {
         }
         .defaultSize(width: 1280, height: 820)
         .commands {
+            // Where Settings… would be: this is the only setting.
+            CommandGroup(replacing: .appSettings) {
+                Toggle("Notify When a Scan Finishes", isOn: $notifies)
+            }
             CommandGroup(replacing: .newItem) {
                 Button("Scan Whole Disk") { model.scan(.disk) }
                     .keyboardShortcut("n", modifiers: [.command, .shift])
@@ -72,6 +77,8 @@ struct DirectStatApp: App {
 final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationWillFinishLaunching(_ notification: Notification) {
         NSWindow.allowsAutomaticWindowTabbing = false
+        // Before launching ends, or a click on a notification that opens the app is lost.
+        Notifier.shared.start()
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {

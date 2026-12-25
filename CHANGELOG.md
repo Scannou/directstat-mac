@@ -17,12 +17,18 @@ page only.
   command line: `directstat-cli similar --identical`.
 - Similar photos and videos: click a preview, or press Space, to compare the files
   of a group side by side. The arrow keys move between groups.
+- Similar photos and videos: a progress bar for the whole search. "Stop" ends it
+  early and shows the matches found so far.
+- Similar photos and videos: show only photos or only videos in the results. Buttons
+  and "Move to Trash" act only on what is shown.
+- A notification when a scan or search finishes while you are in another app. Turn it
+  off on the progress screen or in the DirectStat menu.
 - "Remove All" clears the list of folders to compare.
 
 ### Changed
 
-- Similar photos and videos: results are a compact list with aligned columns.
-  Locations start at the searched folder.
+- Similar photos and videos: results are a compact list with aligned columns
+  and each file's last-modified date. Locations start with the drive's name.
 
 ### Fixed
 

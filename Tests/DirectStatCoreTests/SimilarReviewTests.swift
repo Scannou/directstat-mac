@@ -12,12 +12,35 @@ final class SimilarReviewTests: XCTestCase {
         MediaFile(path: path, bytes: 10, allocated: 10, inPhotosLibrary: library)
     }
 
+    private func tickedPaths(_ r: SimilarReview) -> Set<String> {
+        Set(r.shown.flatMap(\.items).filter { r.isTicked($0) }.map(\.id))
+    }
+
+    func testHiddenKindIsLeftAlone() {
+        var videos = group(file("/v"), [(file("/w"), true)])
+        videos.kind = .videos
+        var r = SimilarReview(groups: [group(file("/a"), [(file("/b"), true)]), videos])
+        r.kind = .videos
+        XCTAssertEqual(r.shown.map { $0.items.map(\.id) }, [["/v", "/w"]])
+        r.tickIdentical()
+        XCTAssertEqual(r.trashJobs.flatMap(\.files).map(\.path), ["/w"])
+
+        r.kind = .photos
+        XCTAssertEqual(r.tickedCount, 0)
+        XCTAssertEqual(r.tickedBytes, 0)
+        XCTAssertTrue(r.trashJobs.isEmpty, "a ticked video isn't deleted while only photos are shown")
+        r.untickAll()
+
+        r.kind = nil
+        XCTAssertEqual(r.tickedCount, 1, "the hidden tick was kept")
+    }
+
     func testOneFileAlwaysStays() {
         var r = SimilarReview(groups: [group(file("/a"), [(file("/b"), false), (file("/c"), true)])])
-        XCTAssertTrue(r.ticked.isEmpty)
-        for item in r.groups[0].items { r.setTicked(true, item, in: r.groups[0]) }
-        XCTAssertEqual(r.ticked, ["/a", "/b"])
-        XCTAssertFalse(r.canTick(r.groups[0].items[2], in: r.groups[0]))
+        XCTAssertTrue(tickedPaths(r).isEmpty)
+        for item in r.shown[0].items { r.setTicked(true, item, in: r.shown[0]) }
+        XCTAssertEqual(tickedPaths(r), ["/a", "/b"])
+        XCTAssertFalse(r.canTick(r.shown[0].items[2], in: r.shown[0]))
         XCTAssertEqual(r.tickedBytes, 20)
         XCTAssertEqual(r.trashJobs.first?.staying.map(\.path), ["/c"])
     }
@@ -28,13 +51,13 @@ final class SimilarReviewTests: XCTestCase {
             group(file("/e"), [(file("/f"), false)]),
         ])
         r.tickIdentical()
-        XCTAssertEqual(r.ticked, ["/b"])
+        XCTAssertEqual(tickedPaths(r), ["/b"])
 
         r = SimilarReview(groups: [group(file("/c"), [(file("/lib", library: true), true)])])
-        r.setTicked(true, r.groups[0].items[1], in: r.groups[0])
-        XCTAssertTrue(r.ticked.isEmpty, "Photos library files can't be ticked")
+        r.setTicked(true, r.shown[0].items[1], in: r.shown[0])
+        XCTAssertTrue(tickedPaths(r).isEmpty, "Photos library files can't be ticked")
         r.tickIdentical()
-        XCTAssertEqual(r.ticked, ["/c"], "the one in the Photos library stays")
+        XCTAssertEqual(tickedPaths(r), ["/c"], "the one in the Photos library stays")
     }
 
     func testTickSimilarAddsToIdentical() {
@@ -43,24 +66,24 @@ final class SimilarReviewTests: XCTestCase {
             group(file("/d"), [(file("/e"), false), (file("/f"), false)]),
         ])
         r.tickSimilar()
-        XCTAssertEqual(r.ticked, ["/c", "/e", "/f"])
+        XCTAssertEqual(tickedPaths(r), ["/c", "/e", "/f"])
         XCTAssertEqual(r.tickedWithoutIdentical, 3)
         r.tickIdentical()
-        XCTAssertEqual(r.ticked, ["/b", "/c", "/e", "/f"])
+        XCTAssertEqual(tickedPaths(r), ["/b", "/c", "/e", "/f"])
         XCTAssertEqual(r.tickedWithoutIdentical, 3)
 
         // The best one of the second group is ticked by hand: leave the rest alone.
         r.untickAll()
-        r.setTicked(true, r.groups[1].items[0], in: r.groups[1])
+        r.setTicked(true, r.shown[1].items[0], in: r.shown[1])
         r.tickSimilar()
-        XCTAssertEqual(r.ticked, ["/c", "/d"])
+        XCTAssertEqual(tickedPaths(r), ["/c", "/d"])
 
         // The best one of the first group is ticked by hand: its twin stays.
         r.untickAll()
-        r.setTicked(true, r.groups[0].items[0], in: r.groups[0])
+        r.setTicked(true, r.shown[0].items[0], in: r.shown[0])
         r.tickIdentical()
         r.tickSimilar()
-        XCTAssertEqual(r.ticked, ["/a", "/c", "/e", "/f"])
+        XCTAssertEqual(tickedPaths(r), ["/a", "/c", "/e", "/f"])
     }
 
     func testClonesFreeNothingWhileOneStays() {
@@ -76,9 +99,9 @@ final class SimilarReviewTests: XCTestCase {
         XCTAssertEqual(DiskSharing.freedBytes(deleting: [file("/other disk")]), 10)
 
         var r = SimilarReview(groups: [group(a, [(b, true), (file("/real copy"), true)])])
-        XCTAssertEqual(r.groups[0].extraBytes, 10)
+        XCTAssertEqual(r.shown[0].extraBytes, 10)
         r.tickIdentical()
-        XCTAssertEqual(r.ticked.count, 2)
+        XCTAssertEqual(tickedPaths(r).count, 2)
         XCTAssertEqual(r.tickedBytes, 10)
     }
 
@@ -98,15 +121,11 @@ final class SimilarReviewTests: XCTestCase {
         XCTAssertEqual(sc.count, 1)
     }
 
-    func testShortPaths() {
-        let names = Paths.shortNames(["/Volumes/A/Photos", "/Volumes/B/Photos", "/Users/x/Movies", "/Users/x/Movies/Old"])
-        XCTAssertEqual(names["/Volumes/A/Photos"], "A/Photos")
-        XCTAssertEqual(Paths.short("/Volumes/B/Photos/2024", in: names), "B/Photos/2024")
-        XCTAssertEqual(Paths.short("/Users/x/Movies", in: names), "Movies")
-        XCTAssertEqual(Paths.short("/Users/x/Movies/Old/a", in: names), "Old/a")
-        XCTAssertNil(Paths.short("/Users/x/Movies2", in: names))
-        XCTAssertEqual(Paths.short("/Users/x", in: Paths.shortNames(["/"])), "/Users/x")
-        XCTAssertEqual(Paths.short("/Users/x/a", in: Paths.shortNames(["/Users/x"], home: "/Users/x")), "~/a")
+    func testLocationStartsWithTheDrive() {
+        XCTAssertEqual(Paths.location("/Volumes/My HDD/Photos/2024"), "My HDD/Photos/2024")
+        XCTAssertEqual(Paths.location("/Volumes/My HDD"), "My HDD")
+        XCTAssertEqual(Paths.location("/Users/x/Pictures", home: "/Users/x"), "~/Pictures")
+        XCTAssertEqual(Paths.location("/System/Volumes/Data/Users/Shared"), "/Users/Shared")
     }
 
     func testRemoveDropsFinishedGroups() {
@@ -116,9 +135,9 @@ final class SimilarReviewTests: XCTestCase {
         ])
         r.tickIdentical()
         r.remove(["/a", "/e"])
-        XCTAssertEqual(r.groups.map { $0.items.map(\.id) }, [["/b", "/c"]])
-        XCTAssertEqual(r.ticked, ["/b"])
-        XCTAssertFalse(r.groups[0].isIdenticalToBest(r.groups[0].items[1]))
+        XCTAssertEqual(r.shown.map { $0.items.map(\.id) }, [["/b", "/c"]])
+        XCTAssertEqual(tickedPaths(r), ["/b"])
+        XCTAssertFalse(r.shown[0].isIdenticalToBest(r.shown[0].items[1]))
     }
 
     func testTrashJobChecksFilesFirst() throws {

@@ -435,32 +435,10 @@ public enum Paths {
         return path
     }
 
-    /// Shortest names that tell `folders` apart: the folder's own name, with
-    /// as many of the folders around it as needed. "/A/Photos" and "/B/Photos"
-    /// become "A/Photos" and "B/Photos".
-    public static func shortNames(_ folders: [String], home: String = NSHomeDirectory()) -> [String: String] {
-        let paths = Array(Set(folders))
-        let parts = paths.map { $0.split(separator: "/") }
-        var names: [String: String] = [:]
-        for (i, path) in paths.enumerated() {
-            var n = 1
-            while n < parts[i].count, parts.indices.contains(where: { $0 != i && parts[$0].suffix(n) == parts[i].suffix(n) }) { n += 1 }
-            if path == "/" || path == dataVolume {
-                names[path] = "/"
-            } else {
-                names[path] = path == home ? "~" : parts[i].suffix(n).joined(separator: "/")
-            }
-        }
-        return names
-    }
-
-    /// `path` as seen from the innermost of the named folders that holds it:
-    /// "Photos/2024/Summer". Nil if none does.
-    public static func short(_ path: String, in names: [String: String]) -> String? {
-        let holding = names.keys.filter { path == $0 || path.hasPrefix($0.hasSuffix("/") ? $0 : $0 + "/") }
-        guard let folder = holding.max(by: { $0.count < $1.count }), let name = names[folder] else { return nil }
-        let rest = path.dropFirst(folder.count).drop { $0 == "/" }
-        return rest.isEmpty ? name : (name == "/" ? "/" : name + "/") + rest
+    /// Starts with the drive's name for anything but the startup disk:
+    /// "Backup/Photos/2024", "~/Pictures/2024".
+    public static func location(_ path: String, home: String = NSHomeDirectory()) -> String {
+        path.hasPrefix("/Volumes/") ? String(path.dropFirst("/Volumes/".count)) : display(path, home: home)
     }
 
     /// The deepest folder that contains every path, or nil if that is only

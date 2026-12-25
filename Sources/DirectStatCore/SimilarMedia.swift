@@ -193,6 +193,7 @@ public struct SimilarCopy: Sendable {
 public struct SimilarGroup: Sendable {
     public internal(set) var best: MediaFile
     public internal(set) var copies: [SimilarCopy]
+    public var kind = MediaKind.photos
     /// Space that deleting the copies frees, without those that belong to a Photos library.
     public var reclaimable: Int64 {
         DiskSharing.freedBytes(deleting: copies.lazy.map(\.file).filter { !$0.inPhotosLibrary })
@@ -210,6 +211,10 @@ public struct SimilarReport: Sendable {
     public var groups: [SimilarGroup] = []
     public var compared = 0
     public var candidates = 0
+    /// Ended early by `SimilarFinder.stop`: more matches may exist.
+    public var stopped = false
+    /// Files left out because of that.
+    public var notCompared = 0
 
     public var notDownloaded = 0
     public var tooSmall = 0
@@ -233,8 +238,13 @@ public struct SimilarProgress: Sendable {
     /// Steps of the current stage. `total` is 0 while listing files.
     public var done = 0
     public var total = 0
-    /// Photos and videos read since the start.
+    /// Photos and videos read since the start, and how many there are to read.
     public var itemsRead = 0
+    public var itemsTotal = 0
+    /// Of the whole search, 0...1. An estimate. Nil while listing files.
+    public var fraction: Double?
+    /// `stop` was called: the files read so far are being compared.
+    public var isStopping = false
     public var currentPath = ""
     public init() {}
 }
@@ -268,24 +278,65 @@ public final class SimilarFinder: @unchecked Sendable {
     private let currentPath = Mutex<String>("")
     private let cancelled = Atomic<Bool>(false)
     private let scanner = Mutex<DiskScanner?>(nil)
-    private let stage = Mutex<(stage: Stage, total: Int)>((.scanning, 0))
+    private let readingStopped = Atomic<Bool>(false)
+    private let confirmingStopped = Atomic<Bool>(false)
+    private let bytesRead = Atomic<Int>(0)
+
+    private struct Step {
+        var stage = Stage.scanning
+        var total = 0
+        /// Measures the step instead of `total` if it is set.
+        var totalBytes = 0
+        /// The part of the whole search this step covers.
+        var part = 0.0...0.0
+        var itemsTotal = 0
+    }
+    private let step = Mutex(Step())
 
     public init(options: SimilarOptions = SimilarOptions()) { self.options = options }
 
     public var progress: SimilarProgress {
         var p = SimilarProgress()
-        (p.stage, p.total) = stage.withLock { $0 }
+        let s = step.withLock { $0 }
+        (p.stage, p.total, p.itemsTotal) = (s.stage, s.total, s.itemsTotal)
         p.done = done.load(ordering: .relaxed)
+        p.isStopping = isStopped
+        if s.stage != .scanning {
+            let inStep = s.totalBytes > 0 ? Double(bytesRead.load(ordering: .relaxed)) / Double(s.totalBytes)
+                : s.total > 0 ? Double(p.done) / Double(s.total) : 0
+            p.fraction = s.part.lowerBound + min(inStep, 1) * (s.part.upperBound - s.part.lowerBound)
+        }
         p.itemsRead = itemsRead.load(ordering: .relaxed)
         p.currentPath = p.stage == .scanning ? scanner.withLock { $0?.progress.currentPath ?? "" }
                                              : currentPath.withLock { $0 }
         return p
     }
 
-    private func begin(_ s: Stage, total: Int) {
-        done.store(0, ordering: .relaxed)
-        stage.withLock { $0 = (s, total) }
+    /// `from` and `to` say which part of `part` the step covers.
+    private func begin(_ s: Stage, total: Int, bytes: Int64 = 0, of part: ClosedRange<Double>,
+                       from: Double = 0, to: Double = 1) {
+        let size = part.upperBound - part.lowerBound
+        step.withLock {
+            done.store(0, ordering: .relaxed)
+            bytesRead.store(0, ordering: .relaxed)
+            $0.stage = s
+            $0.total = total
+            $0.totalBytes = Int(bytes)
+            $0.part = (part.lowerBound + from * size)...(part.lowerBound + to * size)
+        }
     }
+
+    /// Ends the search early but keeps what it found: `run` compares the files
+    /// read so far and returns their groups. Called again while it confirms
+    /// matches, it leaves out the ones not confirmed yet.
+    public func stop() {
+        // An identical-only search has nothing left to do with half-read files.
+        if step.withLock({ $0.stage }) == .confirming { confirmingStopped.store(true, ordering: .relaxed) }
+        readingStopped.store(true, ordering: .relaxed)
+    }
+
+    private var isStopped: Bool { readingStopped.load(ordering: .relaxed) }
+    private var isConfirmingStopped: Bool { confirmingStopped.load(ordering: .relaxed) }
 
     /// `run` returns nil soon after: files being read at that moment are finished first.
     public func cancel() {
@@ -300,7 +351,7 @@ public final class SimilarFinder: @unchecked Sendable {
         var report = SimilarReport()
 
         let start = Date()
-        begin(.scanning, total: 0)
+        begin(.scanning, total: 0, of: 0...0)
         var found: [MediaKind: [MediaFile]] = [:]
         var seen: Set<FileKey> = []
         for folder in folders {
@@ -313,14 +364,36 @@ public final class SimilarFinder: @unchecked Sendable {
         }
         report.scanTime = Date().timeIntervalSince(start)
 
+        // How long each kind takes compared to the others, for the progress.
+        var costs: [Double] = [], items = 0
         for kind in options.kinds {
+            var files = found[kind] ?? []
             if options.identicalOnly {
-                findIdentical(found[kind] ?? [], kind: kind, report: &report)
+                files = SimilarFinder.sameSize(files).flatMap { $0 }
+                costs.append(files.reduce(0) { $0 + SimilarFinder.sampleCost + Double($1.bytes) })
             } else {
-                compare(found[kind] ?? [], kind: kind, report: &report)
+                // Measured: a video takes about as long as 35 photos.
+                costs.append(Double(files.count) * (kind == .photos ? 1 : 35))
+            }
+            items += files.count
+        }
+        step.withLock { $0.itemsTotal = items }
+        let allCosts = max(costs.reduce(0, +), 1)
+        var before = 0.0
+        for (kind, cost) in zip(options.kinds, costs) {
+            let files = found[kind] ?? []
+            let part = (before / allCosts)...((before + cost) / allCosts)
+            before += cost
+            if isStopped {
+                report.notCompared += files.count
+            } else if options.identicalOnly {
+                findIdentical(files, kind: kind, part: part, report: &report)
+            } else {
+                compare(files, kind: kind, part: part, report: &report)
             }
             if isCancelled { return nil }
         }
+        report.stopped = isStopped
         for i in report.groups.indices {
             report.groups[i].best.sharing = DiskSharing(path: report.groups[i].best.path)
             for j in report.groups[i].copies.indices {
@@ -336,14 +409,20 @@ public final class SimilarFinder: @unchecked Sendable {
     }
 
     /// Finds the groups among files of one kind and adds them to the report.
-    private func compare(_ found: [MediaFile], kind: MediaKind, report: inout SimilarReport) {
+    private func compare(_ found: [MediaFile], kind: MediaKind, part: ClosedRange<Double>, report: inout SimilarReport) {
         var start = Date()
-        let photos = readHashes(found, kind: kind, report: &report)
+        // By name: copies often have similar names, so they are read around the
+        // same time, and a search that is stopped early still finds them.
+        let ordered = found.map { (name: ($0.path as NSString).lastPathComponent.lowercased(), file: $0) }
+            .sorted { $0.name < $1.name }.map(\.file)
+        begin(.hashing, total: ordered.count, of: part, to: 0.85)
+        let photos = readHashes(ordered, kind: kind, report: &report)
         if isCancelled { return }
         report.compared += photos.count
         report.hashTime += Date().timeIntervalSince(start)
 
         start = Date()
+        begin(.comparing, total: photos.count, of: part, from: 0.85, to: 0.86)
         let candidates = filesWithMatch(photos, kind: kind)
         if isCancelled { return }
         report.candidates += candidates.count
@@ -351,13 +430,16 @@ public final class SimilarFinder: @unchecked Sendable {
 
         start = Date()
         let useVision = options.useVision && kind == .photos
+        let split = useVision ? 0.97 : 0.86
+        begin(.confirming, total: candidates.count, of: part, from: 0.86, to: split)
         let prints = useVision ? featurePrints(candidates) : [:]
         if isCancelled { return }
-        if useVision { report.visionFailures = candidates.count - prints.count }
-        begin(.confirming, total: 0)
+        if useVision, !isConfirmingStopped { report.visionFailures = candidates.count - prints.count }
+        begin(.confirming, total: candidates.count, of: part, from: split)
         let limit = options.maxVisionDistance
-        report.groups += SimilarFinder.group(candidates, maxHashDistance: Double(options.maxHashDistance)) { a, b in
+        report.groups += SimilarFinder.group(candidates, kind: kind, maxHashDistance: Double(options.maxHashDistance)) { [self] a, b in
             if isCancelled { return Verdict(accepted: false) }
+            done.store(a, ordering: .relaxed)
             let pa = candidates[a], pb = candidates[b]
             if pa.bytes == pb.bytes, self.haveSameContents(pa.path, pb.path) {
                 return Verdict(accepted: true, identical: true)
@@ -394,7 +476,7 @@ public final class SimilarFinder: @unchecked Sendable {
             }
             return n
         }
-        while !isCancelled {
+        while !isCancelled, !isConfirmingStopped {
             guard let na = fill(fa, ba), let nb = fill(fb, bb), na == nb, memcmp(ba, bb, na) == 0 else { return false }
             if na < size { return true }
         }
@@ -405,6 +487,8 @@ public final class SimilarFinder: @unchecked Sendable {
 
     /// Read from each end of a file before reading all of it.
     static let sampleSize = 64 << 10
+    /// Time to open a file and read its ends, as bytes read in that time.
+    private static let sampleCost = 2_000_000.0
 
     private struct ContentKey: Hashable { let bytes: Int64; let digest: Data }
 
@@ -413,12 +497,19 @@ public final class SimilarFinder: @unchecked Sendable {
         Dictionary(grouping: files, by: key).values.filter { $0.count > 1 }
     }
 
+    /// Only these can be the same. Largest files first.
+    private static func sameSize(_ files: [MediaFile]) -> [[MediaFile]] {
+        sets(files.filter { $0.bytes > 0 }) { $0.bytes }.sorted { $0[0].bytes > $1[0].bytes }
+    }
+
     /// Like `compare`, but only for files with the same contents.
-    private func findIdentical(_ found: [MediaFile], kind: MediaKind, report: inout SimilarReport) {
+    private func findIdentical(_ found: [MediaFile], kind: MediaKind, part: ClosedRange<Double>, report: inout SimilarReport) {
         report.compared += found.count
         var start = Date()
-        let sameSize = SimilarFinder.sets(found.filter { $0.bytes > 0 }) { $0.bytes }.flatMap { $0 }
-        begin(.hashing, total: sameSize.count)
+        let sameSize = SimilarFinder.sameSize(found).flatMap { $0 }
+        let samples = Double(sameSize.count) * SimilarFinder.sampleCost
+        let split = samples / max(samples + sameSize.reduce(0) { $0 + Double($1.bytes) }, 1)
+        begin(.hashing, total: sameSize.count, of: part, to: split)
         // Uncompressed pictures often have the same size. Both ends tell them
         // apart without reading them whole.
         let sampled = setsWithSameContents(sameSize, wholeFile: false, kind: kind, report: &report)
@@ -428,15 +519,16 @@ public final class SimilarFinder: @unchecked Sendable {
 
         start = Date()
         let isDone = { (set: [MediaFile]) in set[0].bytes <= Int64(2 * SimilarFinder.sampleSize) }
-        let large = sampled.filter { !isDone($0) }.flatMap { $0 }
-        begin(.confirming, total: large.count)
+        // One set after the other, so a search that is stopped has whole sets.
+        let large = sampled.filter { !isDone($0) }.sorted { $0[0].bytes > $1[0].bytes }.flatMap { $0 }
+        begin(.confirming, total: large.count, bytes: large.reduce(0) { $0 + $1.bytes }, of: part, from: split)
         let sets = sampled.filter(isDone)
             + setsWithSameContents(large, wholeFile: true, kind: kind, report: &report)
         if isCancelled { return }
         // The files of a set are the same, so measuring one is enough.
         let measured = parallelMap(sets.count, threads: options.effectiveThreads(kind)) { [self] i in
             measure(sets[i][0], kind: kind)
-        }
+        }.compactMap { $0 }
         if isCancelled { return }
         for (set, size) in zip(sets, measured) {
             // Without a size it is damaged or in an unknown format: still a copy.
@@ -451,22 +543,26 @@ public final class SimilarFinder: @unchecked Sendable {
             }.sorted(by: MediaFile.byQuality)
             report.groups.append(SimilarGroup(best: files[0], copies: files.dropFirst().map {
                 SimilarCopy(file: $0, identical: true, hashDistance: 0, visionDistance: nil)
-            }))
+            }, kind: kind))
         }
         report.confirmTime += Date().timeIntervalSince(start)
     }
 
     private func setsWithSameContents(_ files: [MediaFile], wholeFile: Bool, kind: MediaKind,
                                       report: inout SimilarReport) -> [[MediaFile]] {
-        let digests = parallelMap(files.count, threads: options.effectiveThreads(kind)) { [self] i -> Result<Data, POSIXError> in
+        let digests = parallelMap(files.count, threads: options.effectiveThreads(kind),
+                                  until: { [self] in isStopped }) { [self] i -> Result<Data, POSIXError>? in
             currentPath.withLock { $0 = files[i].path }
             defer { if !wholeFile { itemsRead.add(1, ordering: .relaxed) } }
-            return digest(files[i], wholeFile: wholeFile)
-        }
+            let result = digest(files[i], wholeFile: wholeFile)
+            // Incomplete if the search was stopped meanwhile.
+            return isStopped ? nil : result
+        }.map { $0 ?? nil }
         if isCancelled { return [] }
         var keys: [String: ContentKey] = [:]
         for (file, result) in zip(files, digests) {
             switch result {
+            case nil: report.notCompared += 1
             case .success(let d): keys[file.path] = ContentKey(bytes: file.bytes, digest: d)
             case .failure(let e):
                 report.unreadable.append(SkippedFile(path: file.path, reason: String(cString: strerror(e.code.rawValue))))
@@ -476,7 +572,7 @@ public final class SimilarFinder: @unchecked Sendable {
     }
 
     /// SHA-256 of the whole file, or of its first and last `sampleSize` bytes.
-    /// After a cancel the result is incomplete and must not be used.
+    /// After a cancel or stop the result is incomplete and must not be used.
     private func digest(_ file: MediaFile, wholeFile: Bool) -> Result<Data, POSIXError> {
         func failure() -> Result<Data, POSIXError> { .failure(POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)) }
         let fd = Darwin.open(file.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
@@ -491,12 +587,13 @@ public final class SimilarFinder: @unchecked Sendable {
         var hash = SHA256()
         for range in ranges {
             var at = range.lowerBound
-            while at < range.upperBound, !isCancelled {
+            while at < range.upperBound, !isCancelled, !isStopped {
                 let n = pread(fd, buffer, min(size, Int(range.upperBound - at)), at)
                 if n < 0 { if errno == EINTR { continue }; return failure() }
                 // Shorter than when it was listed: it is being changed.
                 if n == 0 { return .failure(POSIXError(.EIO)) }
                 hash.update(bufferPointer: UnsafeRawBufferPointer(start: buffer, count: n))
+                bytesRead.add(n, ordering: .relaxed)
                 at += Int64(n)
             }
         }
@@ -583,21 +680,21 @@ public final class SimilarFinder: @unchecked Sendable {
 
     // MARK: - Reading files
 
-    private enum Outcome: Sendable { case ok(MediaFile), tooSmall, blank, unreadable(String) }
+    private enum Outcome: Sendable { case ok(MediaFile), tooSmall, blank, stopped, unreadable(String) }
 
     private func readHashes(_ found: [MediaFile], kind: MediaKind, report: inout SimilarReport) -> [MediaFile] {
-        begin(.hashing, total: found.count)
         let minSide = options.effectiveMinSide(kind)
-        let outcomes = parallelMap(found.count, threads: options.effectiveThreads(kind)) { [self] i -> Outcome in
+        let outcomes = parallelMap(found.count, threads: options.effectiveThreads(kind),
+                                   until: { [self] in isStopped }) { [self] i -> Outcome in
             currentPath.withLock { $0 = found[i].path }
             defer { itemsRead.add(1, ordering: .relaxed) }
             switch kind {
             case .photos: return SimilarFinder.readPhoto(found[i], minSide: minSide)
             case .videos:
                 // A damaged file must not hold up the whole run.
-                return blocking(timeout: 120) {
+                return blocking(timeout: 120, until: { self.isStopped }) {
                     await SimilarFinder.readVideo(found[i], minSide: minSide)
-                } ?? .unreadable("took longer than 2 minutes")
+                } ?? (self.isStopped ? .stopped : .unreadable("took longer than 2 minutes"))
             }
         }
         var photos: [MediaFile] = []
@@ -606,6 +703,7 @@ public final class SimilarFinder: @unchecked Sendable {
             case .ok(let p): photos.append(p)
             case .tooSmall: report.tooSmall += 1
             case .blank: report.blank += 1
+            case .stopped, nil: report.notCompared += 1
             case .unreadable(let why): report.unreadable.append(SkippedFile(path: file.path, reason: why))
             }
         }
@@ -692,8 +790,8 @@ public final class SimilarFinder: @unchecked Sendable {
 
     /// Waits for async work on one of our own threads (never on a Swift
     /// concurrency thread, which this would block). Nil after `timeout` seconds
-    /// or a cancel.
-    private func blocking<T: Sendable>(timeout: TimeInterval,
+    /// or a cancel, or once `stopped` is true.
+    private func blocking<T: Sendable>(timeout: TimeInterval, until stopped: () -> Bool = { false },
                                        _ body: @escaping @Sendable () async -> T) -> T? {
         let box = Results<T>(count: 1)
         let finished = DispatchSemaphore(value: 0)
@@ -704,7 +802,7 @@ public final class SimilarFinder: @unchecked Sendable {
         }
         let deadline = Date().addingTimeInterval(timeout)
         while finished.wait(timeout: .now() + 0.1) == .timedOut {
-            if isCancelled || Date() > deadline {
+            if isCancelled || stopped() || Date() > deadline {
                 task.cancel()
                 return nil
             }
@@ -747,7 +845,6 @@ public final class SimilarFinder: @unchecked Sendable {
 
     /// Files whose hashes are close to those of at least one other file.
     private func filesWithMatch(_ photos: [MediaFile], kind: MediaKind) -> [MediaFile] {
-        begin(.comparing, total: photos.count)
         let limit = options.maxHashDistance
         // Photos have a single hash. Checking it on its own first keeps the
         // comparison of every photo to every other one fast.
@@ -765,14 +862,14 @@ public final class SimilarFinder: @unchecked Sendable {
                 }
                 return false
             }
-        }
+        }.compactMap { $0 }
         // Best first, as `group` expects.
         return zip(photos, matched).filter(\.1).map(\.0).sorted(by: MediaFile.byQuality)
     }
 
     private func featurePrints(_ photos: [MediaFile]) -> [Int: VNFeaturePrintObservation] {
-        begin(.confirming, total: photos.count)
-        let prints = parallelMap(photos.count, threads: options.effectiveThreads(.photos)) { i -> VNFeaturePrintObservation? in
+        let prints = parallelMap(photos.count, threads: options.effectiveThreads(.photos),
+                                 until: { [self] in isConfirmingStopped }) { i -> VNFeaturePrintObservation? in
             guard let source = SimilarFinder.open(photos[i].path),
                   let image = SimilarFinder.thumbnail(source, path: photos[i].path) else { return nil }
             let request = VNGenerateImageFeaturePrintRequest()
@@ -782,7 +879,7 @@ public final class SimilarFinder: @unchecked Sendable {
             return request.results?.first
         }
         var out: [Int: VNFeaturePrintObservation] = [:]
-        for (i, p) in prints.enumerated() { out[i] = p }
+        for (i, p) in prints.enumerated() { out[i] = p ?? nil }
         return out
     }
 
@@ -795,7 +892,7 @@ public final class SimilarFinder: @unchecked Sendable {
     /// Groups files around the best copy. `photos` must be sorted best first.
     /// Every copy is compared to the best one, not to other copies, so a chain
     /// of slightly different pictures doesn't end up in one group.
-    static func group(_ photos: [MediaFile], maxHashDistance: Double,
+    static func group(_ photos: [MediaFile], kind: MediaKind = .photos, maxHashDistance: Double,
                       confirm: (Int, Int) -> Verdict) -> [SimilarGroup] {
         var taken = [Bool](repeating: false, count: photos.count)
         var groups: [SimilarGroup] = []
@@ -810,7 +907,7 @@ public final class SimilarFinder: @unchecked Sendable {
                 copies.append(SimilarCopy(file: photos[j], identical: verdict.identical,
                                           hashDistance: distance, visionDistance: verdict.visionDistance))
             }
-            if !copies.isEmpty { groups.append(SimilarGroup(best: photos[i], copies: copies)) }
+            if !copies.isEmpty { groups.append(SimilarGroup(best: photos[i], copies: copies, kind: kind)) }
         }
         return groups
     }
@@ -824,8 +921,10 @@ public final class SimilarFinder: @unchecked Sendable {
     }
 
     /// Runs `body` for 0..<count on several threads. Counts progress in `done`.
-    /// After a cancel, results are missing and the caller has to drop them.
-    private func parallelMap<T>(_ count: Int, threads: Int, _ body: @escaping @Sendable (Int) -> T) -> [T] {
+    /// Ends early after a cancel or once `stopped` is true; the results that
+    /// are missing then are nil.
+    private func parallelMap<T>(_ count: Int, threads: Int, until stopped: @escaping @Sendable () -> Bool = { false },
+                                _ body: @escaping @Sendable (Int) -> T) -> [T?] {
         let results = Results<T>(count: count)
         let next = Results<Int>(count: 1)
         next.items[0] = 0
@@ -833,7 +932,7 @@ public final class SimilarFinder: @unchecked Sendable {
         for _ in 0..<max(1, min(threads, count)) {
             group.enter()
             let t = Thread { [self] in
-                while !self.isCancelled {
+                while !self.isCancelled, !stopped() {
                     next.lock.lock()
                     let i = next.items[0]!
                     next.items[0] = i + 1
@@ -854,6 +953,6 @@ public final class SimilarFinder: @unchecked Sendable {
             t.start()
         }
         group.wait()
-        return results.items.compactMap { $0 }
+        return results.items
     }
 }

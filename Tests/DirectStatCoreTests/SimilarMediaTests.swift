@@ -134,6 +134,73 @@ final class SimilarMediaTests: XCTestCase {
         XCTAssertEqual(finder.progress.itemsRead, 7, "files with a size of their own aren't opened")
     }
 
+    /// Stops as soon as `count` items are read, and returns the partial report.
+    private func stopEarly(_ options: SimilarOptions, after count: Int) throws -> (SimilarReport, SimilarProgress) {
+        let finder = SimilarFinder(options: options)
+        let watcher = Thread {
+            while finder.progress.itemsRead < count { usleep(100) }
+            finder.stop()
+        }
+        watcher.start()
+        return (try XCTUnwrap(finder.run(folders: [dir.path])), finder.progress)
+    }
+
+    func testStopKeepsWhatWasFound() throws {
+        // Same names in two folders, so the pairs are read one after the other.
+        for i in 0..<40 {
+            let image = try picture(seed: UInt64(i + 1), width: 1600, height: 1200)
+            try save(image, String(format: "a/p%02d.png", i), type: .png)
+            try save(image, String(format: "b/p%02d.jpg", i), type: .jpeg, quality: 0.7)
+        }
+        var options = SimilarOptions()
+        options.useVision = false
+        options.threads = 1
+        let (report, progress) = try stopEarly(options, after: 10)
+        XCTAssertTrue(report.stopped)
+        XCTAssertGreaterThanOrEqual(report.groups.count, 4)
+        XCTAssertLessThan(report.groups.count, 40)
+        XCTAssertEqual(report.compared + report.notCompared, 80)
+        XCTAssertGreaterThan(report.notCompared, 0)
+        XCTAssertEqual(report.unreadable.count, 0)
+        XCTAssertTrue(progress.isStopping)
+
+        let full = SimilarFinder(options: options)
+        XCTAssertNil(full.progress.fraction)
+        let all = try XCTUnwrap(full.run(folders: [dir.path]))
+        XCTAssertFalse(all.stopped)
+        XCTAssertEqual(all.groups.count, 40)
+        XCTAssertEqual(all.notCompared, 0)
+        XCTAssertEqual(full.progress.itemsTotal, 80)
+        XCTAssertGreaterThan(try XCTUnwrap(full.progress.fraction), 0.9)
+    }
+
+    func testStoppedIdenticalSearchHasNoHalfReadFiles() throws {
+        // The same size, start and end, but every second pair differs in the middle.
+        for i in 0..<30 {
+            var data = Data(repeating: 0, count: 3_000_000 + i / 2)
+            data[10] = UInt8(i / 2)
+            try data.write(to: dir.appendingPathComponent("a\(i).mkv"))
+            if i % 2 == 1 { data[1_500_000] = 1 }
+            try data.write(to: dir.appendingPathComponent("b\(i).mkv"))
+        }
+        var options = SimilarOptions()
+        options.kinds = [.photos, .videos]
+        options.identicalOnly = true
+        options.threads = 2
+        let finder = SimilarFinder(options: options)
+        let watcher = Thread {
+            while finder.progress.stage != .confirming || finder.progress.done < 6 { usleep(50) }
+            finder.stop()
+        }
+        watcher.start()
+        // On a slow machine the search may be over before it is stopped.
+        let report = try XCTUnwrap(finder.run(folders: [dir.path]))
+        for g in report.groups {
+            let first = try Data(contentsOf: URL(fileURLWithPath: g.best.path))
+            for c in g.copies { XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: c.file.path)), first) }
+        }
+    }
+
     func testVideoDistance() {
         func video(_ hashes: [UInt64?], duration: Double = 60, width: Int = 1920) -> MediaFile {
             MediaFile(path: "/v", width: width, height: 1080, duration: duration, hashes: hashes)

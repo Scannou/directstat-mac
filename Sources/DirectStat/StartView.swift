@@ -88,7 +88,7 @@ struct StartView: View {
 
     private var similarRow: some View {
         StartRow(icon: "photo.on.rectangle", title: "Similar photos and videos",
-                 detail: similar.finishedAt.map { "Scanned at \(Fmt.time($0))" }
+                 detail: similar.finishedText
                      ?? "Find near-duplicates and choose which to delete",
                  showResults: similar.finishedAt == nil ? nil : { model.showResults(.similar) }) {
             Button { model.openSimilarSetup() } label: { Text("Find…").frame(minWidth: 64) }
@@ -203,14 +203,7 @@ struct ScanningView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             switch target {
-            case .similar:
-                let p = similar.progress
-                BigNumber(kicker: similar.searching.identicalOnly
-                              ? "Looking for identical \(similar.searching.media.name())"
-                              : "Comparing \(similar.searching.media.name())",
-                          number: "\(Fmt.count(p.itemsRead)) items so far", detail: "")
-                pathLine(p.stage == .scanning || p.stage == .hashing ? Paths.display(p.currentPath) : p.total > 0 ? "\(p.stage.rawValue): \(Fmt.count(p.done)) of \(Fmt.count(p.total))"
-                         : "\(p.stage.rawValue)…")
+            case .similar: similarProgress
             case .disk:
                 let used = model.disk?.used ?? 0
                 BigNumber(kicker: "Scanning \(model.diskName)", number: Fmt.bytes(model.progress.bytes),
@@ -228,14 +221,49 @@ struct ScanningView: View {
                           number: "\(Fmt.bytes(model.progress.bytes)) so far", detail: "")
                 pathLine(Paths.display(model.progress.currentPath))
             }
-            Button("Cancel") { model.goBack() }
+            stopButton
                 .keyboardShortcut(.cancelAction)
                 .controlSize(.extraLarge)
                 .padding(.top, 4)
+            NotifyToggle()
         }
         .frame(maxWidth: 680)
         .padding(.horizontal, 24)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    @ViewBuilder private var similarProgress: some View {
+        let p = similar.progress
+        let media = similar.searching.media.name()
+        BigNumber(kicker: p.isStopping ? "Stopping: checking what was found so far"
+                      : similar.searching.identicalOnly ? "Looking for identical \(media)" : "Comparing \(media)",
+                  number: p.fraction == nil ? "Listing files…"
+                      : "\(Fmt.count(p.itemsRead)) of \(Fmt.count(p.itemsTotal)) files",
+                  detail: p.fraction.map { "\(Int($0 * 100))%" } ?? "")
+        Bar(fraction: p.fraction ?? 0, color: .blue)
+            .accessibilityElement()
+            .accessibilityLabel("Search progress")
+            .accessibilityValue("\(Int((p.fraction ?? 0) * 100)) percent")
+        switch p.stage {
+        case .scanning, .hashing: pathLine(Paths.display(p.currentPath))
+        case .comparing, .confirming:
+            pathLine(p.total > 0 ? "\(p.stage.rawValue): \(Fmt.count(p.done)) of \(Fmt.count(p.total))" : "\(p.stage.rawValue)…")
+        }
+    }
+
+    @ViewBuilder private var stopButton: some View {
+        // Nothing can be found while files are only being listed.
+        if target == .similar, similar.progress.fraction != nil {
+            HStack(spacing: 16) {
+                Button("Stop") { similar.stop() }
+                    // A second click skips the matches that aren't confirmed yet.
+                    .disabled(similar.progress.isStopping && similar.progress.stage != .confirming)
+                Text("Shows the matches found so far. To discard them, go back.")
+                    .font(.callout).foregroundStyle(.secondary)
+            }
+        } else {
+            Button("Cancel") { model.goBack() }
+        }
     }
 
     private func pathLine(_ text: String) -> some View {

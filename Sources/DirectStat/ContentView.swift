@@ -32,6 +32,19 @@ struct ContentView: View {
                     Button("Next Group") { similar.compareNext(1) }.help("Right Arrow")
                 }
             } else if model.isShowingResults {
+                if model.screen == .results(.similar), similar.canChooseKind {
+                    ToolbarItem(placement: .primaryAction) {
+                        Picker("Show", selection: $similar.shownKind) {
+                            Text("All").tag(MediaKind?.none)
+                            Text("Photos").tag(MediaKind?.some(.photos))
+                            Text("Videos").tag(MediaKind?.some(.videos))
+                        }
+                        .pickerStyle(.segmented)
+                        // Away from Scan Again, which isn't part of the switch.
+                        .padding(.trailing, 16)
+                        .help("Show photos, videos or both. Buttons act only on what is shown")
+                    }
+                }
                 ToolbarItem(placement: .primaryAction) {
                     Button("Scan Again") { model.scanAgain() }
                         .help("Scan the same place again (⌘R)")

@@ -13,6 +13,7 @@ public struct SimilarReview: Sendable {
 
     public struct Group: Identifiable, Sendable {
         public let id: Int
+        public let kind: MediaKind
         /// Best copy first.
         public fileprivate(set) var items: [Item]
 
@@ -24,20 +25,28 @@ public struct SimilarReview: Sendable {
         }
     }
 
-    public private(set) var groups: [Group]
-    /// Paths of the ticked files.
-    public private(set) var ticked: Set<String> = []
+    private var groups: [Group]
+    /// Paths of the ticked files, shown or not.
+    private var ticked: Set<String> = []
+    /// Show only groups of this kind. Everything here covers only shown groups,
+    /// so nothing the user can't see is ever ticked or deleted.
+    public var kind: MediaKind?
+
+    public var shown: [Group] { kind == nil ? groups : groups.filter { $0.kind == kind } }
+    public var isEmpty: Bool { groups.isEmpty }
+    public var hasTicked: Bool { !ticked.isEmpty && tickedCount > 0 }
+    public var tickedCount: Int { shown.reduce(0) { $0 + $1.items.count { ticked.contains($0.id) } } }
 
     public init(groups: [SimilarGroup] = []) {
         self.groups = groups.enumerated().map { id, g in
-            Group(id: id, items: [Item(file: g.best, exact: true)]
+            Group(id: id, kind: g.kind, items: [Item(file: g.best, exact: true)]
                   + g.copies.map { Item(file: $0.file, exact: $0.identical) })
         }
     }
 
     /// Space that deleting the ticked files frees.
     public var tickedBytes: Int64 {
-        DiskSharing.freedBytes(deleting: groups.lazy.flatMap(\.items).filter { ticked.contains($0.id) }.map(\.file))
+        DiskSharing.freedBytes(deleting: shown.lazy.flatMap(\.items).filter { ticked.contains($0.id) }.map(\.file))
     }
 
     public func isTicked(_ item: Item) -> Bool { ticked.contains(item.id) }
@@ -56,11 +65,11 @@ public struct SimilarReview: Sendable {
         ticked.insert(item.id)
     }
 
-    public mutating func untickAll() { ticked = [] }
+    public mutating func untickAll() { ticked.subtract(shown.flatMap { $0.items.map(\.id) }) }
 
     /// Also ticks every file of which a byte-for-byte identical one stays.
     public mutating func tickIdentical() {
-        for g in groups {
+        for g in shown {
             let exact = g.items.filter(\.exact)
             // Photos library files stay anyway, so prefer them as the one to keep.
             guard let keep = exact.first(where: \.file.inPhotosLibrary)
@@ -72,7 +81,7 @@ public struct SimilarReview: Sendable {
     /// Also ticks every file that only looks like the best one. Skips groups
     /// where the best file, and all identical to it, are ticked themselves.
     public mutating func tickSimilar() {
-        for g in groups {
+        for g in shown {
             guard let best = g.items.first else { continue }
             let isBest = { (item: Item) in item.id == best.id || g.isIdenticalToBest(item) }
             guard g.items.contains(where: { isBest($0) && !ticked.contains($0.id) }) else { continue }
@@ -82,7 +91,7 @@ public struct SimilarReview: Sendable {
 
     /// Ticked files whose exact content would be lost, because no identical file stays.
     public var tickedWithoutIdentical: Int {
-        groups.reduce(0) { sum, g in
+        shown.reduce(0) { sum, g in
             let exactStays = g.items.contains { $0.exact && !ticked.contains($0.id) }
             return sum + g.items.filter { ticked.contains($0.id) && !($0.exact && exactStays) }.count
         }
@@ -90,7 +99,7 @@ public struct SimilarReview: Sendable {
 
     /// One job per group that has ticked files.
     public var trashJobs: [TrashJob] {
-        groups.compactMap { g in
+        shown.compactMap { g in
             let files = g.items.filter { ticked.contains($0.id) }.map(\.file)
             if files.isEmpty { return nil }
             return TrashJob(files: files, staying: g.items.filter { !ticked.contains($0.id) }.map(\.file))

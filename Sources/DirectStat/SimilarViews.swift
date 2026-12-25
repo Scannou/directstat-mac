@@ -53,7 +53,6 @@ final class SimilarModel: ObservableObject {
     @Published private(set) var isTrashing = false
     /// Why files couldn't be moved to the Trash the last time, by path.
     @Published private(set) var failures: [String: String] = [:]
-    private var folderNames: [String: String] = [:]
 
     /// Path of the row the keyboard acts on.
     @Published var selected: String?
@@ -119,14 +118,12 @@ final class SimilarModel: ObservableObject {
         // Its own thread: the search blocks until it is done.
         let thread = Thread {
             let report = f.run(folders: folders)
-            let names = Paths.shortNames(folders.map { DiskScanner.resolveRoot($0).path })
             DispatchQueue.main.async {
                 guard self.finder === f, let report else { return }
                 self.cancel()
                 self.report = report
                 self.review = SimilarReview(groups: report.groups)
                 self.searchedFolders = folders
-                self.folderNames = names
                 self.failures = [:]
                 self.selected = nil
                 self.comparing = nil
@@ -147,7 +144,44 @@ final class SimilarModel: ObservableObject {
         timer = nil
     }
 
+    /// "Scanned at 12:31", nil before the first search.
+    var finishedText: String? {
+        finishedAt.map { (report.stopped ? "Stopped at " : "Scanned at ") + Fmt.time($0) }
+    }
+
+    /// "17 groups, 19 extra copies, 5 MB", of what is shown.
+    var summary: String {
+        let groups = review.shown
+        if groups.isEmpty { return "No \(searched.adjective) \(shownMedia.name(or: true)) found" }
+        let extra = groups.reduce(0) { $0 + $1.items.count - 1 }
+        return "\(Fmt.count(groups.count)) \(groups.count == 1 ? "group" : "groups"), "
+            + "\(Fmt.count(extra)) extra \(extra == 1 ? "copy" : "copies"), \(Fmt.bytes(groups.reduce(0) { $0 + $1.extraBytes }))"
+    }
+
+    /// Ends the search and shows what it found so far.
+    func stop() { finder?.stop() }
+
     // MARK: Review
+
+    /// Nil shows photos and videos.
+    var shownKind: MediaKind? {
+        get { review.kind }
+        set {
+            guard !isTrashing else { return }
+            review.kind = newValue
+            selected = nil
+        }
+    }
+    /// Only if both were searched for.
+    var canChooseKind: Bool { searched.media == .both && !review.isEmpty }
+    /// What the list is about, for use in a sentence.
+    var shownMedia: Media {
+        switch review.kind {
+        case .photos: return .photos
+        case .videos: return .videos
+        case nil: return searched.media
+        }
+    }
 
     func setTicked(_ on: Bool, _ item: SimilarReview.Item, in group: SimilarReview.Group) {
         guard !isTrashing else { return }
@@ -156,8 +190,8 @@ final class SimilarModel: ObservableObject {
 
     // MARK: Compare
 
-    var comparedGroup: SimilarReview.Group? { review.groups.first { $0.id == comparing } }
-    var comparedIndex: Int? { review.groups.firstIndex { $0.id == comparing } }
+    var comparedGroup: SimilarReview.Group? { review.shown.first { $0.id == comparing } }
+    var comparedIndex: Int? { review.shown.firstIndex { $0.id == comparing } }
 
     func compare(_ group: SimilarReview.Group) { MainWindow.keepingFrame { comparing = group.id } }
     func stopComparing() { MainWindow.keepingFrame { comparing = nil } }
@@ -165,8 +199,8 @@ final class SimilarModel: ObservableObject {
     /// Goes to another group; after the last one comes the first.
     func compareNext(_ step: Int) {
         guard let i = comparedIndex, !isTrashing else { return }
-        let count = review.groups.count
-        comparing = review.groups[(i + step + count) % count].id
+        let count = review.shown.count
+        comparing = review.shown[(i + step + count) % count].id
     }
 
     /// Arrows and Space in the list, arrows and Esc in the comparison.
@@ -181,7 +215,7 @@ final class SimilarModel: ObservableObject {
             }
             return true
         }
-        let rows = review.groups.flatMap { g in g.items.map { (id: $0.id, group: g) } }
+        let rows = review.shown.flatMap { g in g.items.map { (id: $0.id, group: g) } }
         let row = rows.firstIndex { $0.id == selected }
         switch key {
         case 125: selected = rows.isEmpty ? nil : rows[min((row ?? -1) + 1, rows.count - 1)].id
@@ -200,10 +234,8 @@ final class SimilarModel: ObservableObject {
 
     // MARK: Files
 
-    /// The folder a file is in, as seen from the searched one.
-    func shortFolder(of file: MediaFile) -> String {
-        let folder = (file.path as NSString).deletingLastPathComponent
-        return Paths.short(folder, in: folderNames) ?? Paths.display(folder)
+    func folder(of file: MediaFile) -> String {
+        Paths.location((file.path as NSString).deletingLastPathComponent)
     }
 
     func tickIdentical() { review.tickIdentical() }
@@ -264,7 +296,7 @@ final class SimilarModel: ObservableObject {
                 self.failures = Dictionary(failed.map { ($0.path, $0.reason) }, uniquingKeysWith: { a, _ in a })
                 if let index, self.comparedIndex == nil {
                     // Nothing left to compare in this group: on to the next one.
-                    let groups = self.review.groups
+                    let groups = self.review.shown
                     MainWindow.keepingFrame { self.comparing = groups.isEmpty ? nil : groups[min(index, groups.count - 1)].id }
                 }
                 guard !failed.isEmpty else { return }
@@ -453,30 +485,30 @@ struct SimilarResults: View {
             if model.comparing == nil {
                 Button("Tick Identical") { model.tickIdentical() }
                     .help("Ticks only files that are the same byte for byte as one that stays")
-                    .disabled(model.review.groups.isEmpty)
+                    .disabled(model.review.shown.isEmpty)
                 if !model.searched.identicalOnly {
                     Button("Tick Similar") { model.tickSimilar() }
                         .help("Ticks files that only look like the best one. Check them: burst shots can match too")
-                        .disabled(model.review.groups.isEmpty)
+                        .disabled(model.review.shown.isEmpty)
                 }
                 Button("Untick All") { model.untickAll() }
-                    .disabled(model.review.ticked.isEmpty)
+                    .disabled(!model.review.hasTicked)
             }
             Spacer()
-            let ticked = model.review.ticked.count
+            let ticked = model.review.tickedCount
             Text(ticked == 0 ? "0 ticked" : "\(Fmt.count(ticked)) ticked (\(Fmt.bytes(model.review.tickedBytes)))")
                 .monospacedDigit()
                 .help("Space that emptying the Trash will free. Copies that share their data with a file that stays free nothing")
             Button("Move to Trash…") { model.trashTicked() }
                 .buttonStyle(.borderedProminent)
-                .disabled(model.review.ticked.isEmpty)
+                .disabled(!model.review.hasTicked)
         }
     }
 }
 
 /// Widths shared by the column titles and the rows.
 private enum Column {
-    static let dimensions: CGFloat = 92, size: CGFloat = 66, match: CGFloat = 66
+    static let modified: CGFloat = 88, dimensions: CGFloat = 92, size: CGFloat = 66, match: CGFloat = 66
     static let finder: CGFloat = 28, trash: CGFloat = 40
     static let spacing: CGFloat = 12
     /// From the window's edge to the first and last column.
@@ -493,8 +525,8 @@ private struct SimilarList: View {
         VStack(spacing: 0) {
             titles
             Divider()
-            if model.review.groups.isEmpty {
-                Text(model.report.groups.isEmpty ? "No \(model.searched.adjective) \(model.searched.media.name(or: true)) found." : "No more groups to review.")
+            if model.review.shown.isEmpty {
+                Text(emptyText)
                     .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
@@ -503,7 +535,7 @@ private struct SimilarList: View {
                         // The rows sit directly in the lazy stack, so a group with
                         // hundreds of files doesn't load all its previews at once.
                         LazyVStack(alignment: .leading, spacing: 0) {
-                            ForEach(model.review.groups) { group in
+                            ForEach(model.review.shown) { group in
                                 GroupHeader(group: group)
                                 ForEach(group.items) { FileRow(group: group, item: $0).id($0.id) }
                             }
@@ -522,10 +554,9 @@ private struct SimilarList: View {
 
     private var titles: some View {
         HStack(spacing: Column.spacing) {
-            let groups = model.review.groups
-            let extra = groups.reduce(0) { $0 + $1.items.count - 1 }
+            let groups = model.review.shown
             HStack(spacing: 14) {
-                Text("\(Fmt.count(groups.count)) groups, \(Fmt.count(extra)) extra copies, \(Fmt.bytes(groups.reduce(0) { $0 + $1.extraBytes }))")
+                Text(groups.isEmpty ? "" : model.summary)
                     .font(.system(size: 13, weight: .semibold)).foregroundStyle(.primary)
                     .help("Space that deleting the extra copies frees. Copies that share their data with another file aren't counted")
                 if skippedCount > 0 {
@@ -536,6 +567,7 @@ private struct SimilarList: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             if !groups.isEmpty {
+                Text("Modified").frame(width: Column.modified, alignment: .trailing)
                 Text("Dimensions").frame(width: Column.dimensions, alignment: .trailing)
                 Text("Size").frame(width: Column.size, alignment: .trailing).help("Size on disk")
                 Text("Match").frame(width: Column.match, alignment: .leading).padding(.leading, 8)
@@ -548,9 +580,16 @@ private struct SimilarList: View {
         .monospacedDigit()
         .lineLimit(1)
         .padding(.horizontal, Column.margin)
-        .frame(width: model.review.groups.isEmpty ? nil : listWidth)
+        .frame(width: model.review.shown.isEmpty ? nil : listWidth)
         .frame(maxWidth: .infinity, alignment: .leading)
         .frame(height: 34)
+    }
+
+    private var emptyText: String {
+        let kind = model.shownKind
+        guard !model.report.groups.contains(where: { kind == nil || $0.kind == kind }) else { return "No more groups to review." }
+        let what = "No \(model.searched.adjective) \(model.shownMedia.name(or: true)) found"
+        return model.report.stopped ? what + " before the search was stopped." : what + "."
     }
 
     private var skippedCount: Int {
@@ -643,12 +682,19 @@ private struct FileRow: View {
                 if let failure = model.failures[item.id] {
                     Text(failure).font(.system(size: 12)).foregroundStyle(.red)
                 } else {
-                    Text(model.shortFolder(of: file)).font(.system(size: 12)).foregroundStyle(.secondary)
+                    Text(model.folder(of: file)).font(.system(size: 12)).foregroundStyle(.secondary)
                 }
             }
             .truncationMode(.middle)
             .help(path)
             .frame(maxWidth: .infinity, alignment: .leading)
+            VStack(alignment: .trailing, spacing: 1) {
+                Text(Fmt.day(file.modified))
+                Text(file.modified.formatted(date: .omitted, time: .shortened))
+                    .font(.system(size: 12)).foregroundStyle(.secondary)
+            }
+            .frame(width: Column.modified, alignment: .trailing)
+            .help("Last modified \(Fmt.date(file.modified))")
             VStack(alignment: .trailing, spacing: 1) {
                 // Unknown for formats macOS can't read.
                 Text(file.dimensionsText ?? "–")
@@ -725,12 +771,13 @@ private struct CompareCard: View {
                 .onTapGesture(count: 2) { model.open(file) }
                 .help("Double-click to open")
             VStack(alignment: .leading, spacing: 4) {
-                Text((path as NSString).lastPathComponent).font(.system(size: 14, weight: .semibold)).lineLimit(3)
+                Text((path as NSString).lastPathComponent).font(.system(size: 14, weight: .semibold)).lineLimit(2)
                 if let failure = model.failures[item.id] {
                     Text(failure).font(.system(size: 12)).foregroundStyle(.red).lineLimit(2)
                 } else {
-                    Text(model.shortFolder(of: file)).font(.system(size: 12)).foregroundStyle(.secondary).lineLimit(2)
+                    Text(model.folder(of: file)).font(.system(size: 12)).foregroundStyle(.secondary).lineLimit(2)
                 }
+                Text("Modified \(Fmt.date(file.modified))").font(.system(size: 12)).foregroundStyle(.secondary).lineLimit(1)
                 Spacer(minLength: 4)
                 HStack(spacing: 8) {
                     MatchLabel(group: group, item: item)
@@ -809,6 +856,7 @@ private extension View {
 }
 
 private extension MediaFile {
+    var modified: Date { Date(timeIntervalSince1970: TimeInterval(modTime)) }
     /// Nil for formats macOS can't read.
     var dimensionsText: String? { width > 0 ? "\(width) × \(height)" : nil }
     /// Nil for a photo.

@@ -84,7 +84,10 @@ final class AppModel: ObservableObject {
         NotificationCenter.default.addObserver(
             forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main
         ) { [weak self] _ in
-            MainActor.assumeIsolated { self?.refreshSystemState() }
+            MainActor.assumeIsolated {
+                self?.refreshSystemState()
+                Notifier.shared.refresh()
+            }
         }
         #if DEBUG
         // Dev aid: `DirectStat --scan <path>` starts scanning right away.
@@ -130,7 +133,7 @@ final class AppModel: ObservableObject {
         case .similarSetup: return name(of: .similar)
         case .results(.similar):
             guard let i = similar.comparedIndex else { return name(of: .similar) }
-            return "Compare group \(Fmt.count(i + 1)) of \(Fmt.count(similar.review.groups.count))"
+            return "Compare group \(Fmt.count(i + 1)) of \(Fmt.count(similar.review.shown.count))"
         case .scanning(let t), .results(let t): return name(of: t)
         }
     }
@@ -141,9 +144,9 @@ final class AppModel: ObservableObject {
         case .scanning: return "Scanning…"
         case .results(.similar):
             if let g = similar.comparedGroup { return "\(Fmt.count(g.items.count)) files, \(g.extraText)" }
-            return similar.finishedAt.map {
-                "Scanned at \(Fmt.time($0)), \(Fmt.count(similar.report.compared)) \(similar.searched.media.name()) compared"
-            } ?? ""
+            let r = similar.report
+            let of = r.stopped ? " of \(Fmt.count(r.compared + r.notCompared))" : ""
+            return "\(similar.finishedText ?? ""), \(Fmt.count(r.compared))\(of) \(similar.searched.media.name()) compared"
         case .results:
             return shown.map { "\(Fmt.bytes($0.result.root.size)), scanned at \(Fmt.time($0.finishedAt))" } ?? ""
         }
@@ -221,7 +224,11 @@ final class AppModel: ObservableObject {
     func findSimilar(_ query: SimilarModel.Query, in folders: [String]) {
         guard canStartScan, !MainWindow.hasSheet, !folders.isEmpty else { return }
         go(.scanning(.similar))
-        similar.search(folders, for: query) { [weak self] in self?.go(.results(.similar)) }
+        similar.search(folders, for: query) { [weak self] in
+            guard let self else { return }
+            self.go(.results(.similar))
+            Notifier.shared.scanFinished("Search finished", self.similar.summary)
+        }
     }
 
     func scan(_ target: Target) {
@@ -262,6 +269,7 @@ final class AppModel: ObservableObject {
                 self.zoomRoot = nil
                 self.volume = VolumeInfo.forPath(r.rootPath)
                 self.go(.results(target))
+                Notifier.shared.scanFinished("Scan finished", "\(self.name(of: target)): \(Fmt.bytes(r.root.size))")
             }
         }
     }
@@ -530,6 +538,17 @@ enum Fmt {
         f.doesRelativeDateFormatting = true
         return f
     }()
+
+    private static let dayFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateStyle = .medium
+        f.timeStyle = .none
+        f.doesRelativeDateFormatting = true
+        return f
+    }()
+
+    /// "Today", "12 Mar 2024"
+    static func day(_ d: Date) -> String { dayFormatter.string(from: d) }
 
     /// "Today at 14:05", "12 Mar 2024 at 09:30"; empty if unknown.
     static func date(_ d: Date?) -> String {
