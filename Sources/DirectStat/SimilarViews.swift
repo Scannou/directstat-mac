@@ -5,86 +5,90 @@ import SwiftUI
 
 @MainActor
 final class SimilarModel: ObservableObject {
-    static let windowID = "similar"
+    enum Place { case pictures, home, other }
 
-    enum Phase { case setup, searching, results }
+    // What to search next.
+    @Published var place = Place.pictures
+    @Published private(set) var otherFolders: [String] = []
 
-    @Published private(set) var phase: Phase = .setup
-    @Published var folders: [String] = []
-    @Published var kind = MediaKind.photos
-    @Published var hardDisk = false
-    @Published private(set) var progress: (stage: SimilarFinder.Stage, done: Int, total: Int) = (.scanning, 0, 0)
+    @Published private(set) var progress = SimilarProgress()
+
+    // The last finished search. A cancelled one leaves it alone.
+    @Published private(set) var finishedAt: Date?
     @Published private(set) var report = SimilarReport()
     @Published private(set) var review = SimilarReview()
-    /// What the shown results are about; `kind` may be changed for the next search.
-    @Published private(set) var searchedKind = MediaKind.photos
+    private(set) var searchedFolders: [String] = []
     @Published private(set) var isTrashing = false
 
     private var finder: SimilarFinder?
     private var timer: Timer?
 
-    // MARK: Search
+    // MARK: Setup
 
-    func addFolders() {
-        let panel = NSOpenPanel()
-        panel.canChooseDirectories = true
-        panel.canChooseFiles = false
-        panel.allowsMultipleSelection = true
-        panel.prompt = "Add"
-        panel.message = "Choose folders or drives to compare"
-        guard panel.runModal() == .OK else { return }
-        for path in panel.urls.map(\.path) where !folders.contains(path) { folders.append(path) }
+    var folders: [String] {
+        switch place {
+        case .pictures:
+            let url = FileManager.default.urls(for: .picturesDirectory, in: .userDomainMask).first
+            return [url?.path ?? NSHomeDirectory() + "/Pictures"]
+        case .home: return [NSHomeDirectory()]
+        case .other: return otherFolders
+        }
     }
 
-    func search() {
-        guard !folders.isEmpty, phase != .searching else { return }
+    /// Several folders or drives can be compared with each other.
+    func addFolders() {
+        MainWindow.pickFolders(message: "Choose folders or drives to compare", prompt: "Choose", several: true) {
+            [weak self] in self?.add($0)
+        }
+    }
+
+    func add(_ paths: [String]) {
+        guard !paths.isEmpty else { return }
+        for p in paths where !otherFolders.contains(p) { otherFolders.append(p) }
+        place = .other
+    }
+
+    func removeFolder(_ path: String) {
+        otherFolders.removeAll { $0 == path }
+        if otherFolders.isEmpty, place == .other { place = .pictures }
+    }
+
+    // MARK: Search
+
+    /// Calls `finished` when done, but not after a cancel.
+    func search(_ folders: [String], finished: @escaping @MainActor () -> Void) {
+        cancel()
         var options = SimilarOptions()
-        options.kind = kind
-        if hardDisk { options.threads = 2 }
+        options.kinds = [.photos, .videos]
         let f = SimilarFinder(options: options)
         finder = f
-        searchedKind = kind
-        progress = f.progress
-        phase = .searching
-        timer = Timer.scheduledTimer(withTimeInterval: 0.2, repeats: true) { [weak self] _ in
+        progress = SimilarProgress()
+        timer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self, let f = self.finder else { return }
                 self.progress = f.progress
             }
         }
-        let folders = folders
         // Its own thread: the search blocks until it is done.
         let thread = Thread {
             let report = f.run(folders: folders)
-            DispatchQueue.main.async { self.finish(f, report) }
+            DispatchQueue.main.async {
+                guard self.finder === f, let report else { return }
+                self.cancel()
+                self.report = report
+                self.review = SimilarReview(groups: report.groups)
+                self.searchedFolders = folders
+                self.finishedAt = Date()
+                finished()
+            }
         }
         thread.stackSize = 8 << 20
         thread.qualityOfService = .userInitiated
         thread.start()
     }
 
-    private func finish(_ f: SimilarFinder, _ report: SimilarReport?) {
-        guard finder === f, let report else { return }
-        stopTimer()
-        self.report = report
-        review = SimilarReview(groups: report.groups)
-        phase = .results
-    }
-
     func cancel() {
         finder?.cancel()
-        stopTimer()
-        phase = .setup
-    }
-
-    func newSearch() {
-        guard !isTrashing else { return }
-        phase = .setup
-        review = SimilarReview()
-        report = SimilarReport()
-    }
-
-    private func stopTimer() {
         finder = nil
         timer?.invalidate()
         timer = nil
@@ -115,7 +119,7 @@ final class SimilarModel: ObservableObject {
     /// Asks for confirmation, then moves the ticked files to the Trash.
     func trashTicked() {
         let jobs = review.trashJobs
-        guard !jobs.isEmpty, !isTrashing else { return }
+        guard !jobs.isEmpty, !isTrashing, !MainWindow.hasSheet else { return }
         let files = jobs.flatMap(\.files)
         let alert = NSAlert()
         alert.alertStyle = .warning
@@ -130,8 +134,12 @@ final class SimilarModel: ObservableObject {
             + "At least one file of every group stays.\n\n" + warning + list.joined(separator: "\n")
         alert.addButton(withTitle: "Move to Trash")
         alert.addButton(withTitle: "Cancel")
-        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        MainWindow.present(alert) { [weak self] confirmed in
+            if confirmed { self?.run(jobs) }
+        }
+    }
 
+    private func run(_ jobs: [TrashJob]) {
         isTrashing = true
         Task.detached(priority: .userInitiated) {
             var trashed: Set<String> = [], failures: [SkippedFile] = []
@@ -150,141 +158,116 @@ final class SimilarModel: ObservableObject {
                                                   : "Couldn't move \(failed.count) files to the Trash"
                 a.informativeText = failed.prefix(8)
                     .map { "\(Paths.display($0.path)): \($0.reason)" }.joined(separator: "\n\n")
-                a.runModal()
+                MainWindow.present(a)
             }
         }
     }
 }
 
-// MARK: - Window
+// MARK: - Setup
 
-/// Opens the window. A view of its own because `openWindow` needs one.
-struct FindSimilarButton: View {
-    @Environment(\.openWindow) private var openWindow
-
-    var body: some View {
-        Button("Find Similar Photos & Videos…") { openWindow(id: SimilarModel.windowID) }
-    }
-}
-
-struct SimilarView: View {
-    @EnvironmentObject var model: SimilarModel
+struct SimilarSetup: View {
     @EnvironmentObject var app: AppModel
-
-    var body: some View {
-        Group {
-            switch model.phase {
-            case .setup: SimilarSetup()
-            case .searching: SimilarProgress()
-            case .results: SimilarResults()
-            }
-        }
-        .frame(minWidth: 720, minHeight: 480)
-        .background(WindowReader { app.similarWindow = $0 })
-    }
-}
-
-/// Reports the window a view is in.
-private struct WindowReader: NSViewRepresentable {
-    let onWindow: (NSWindow) -> Void
-
-    final class Reader: NSView {
-        var onWindow: ((NSWindow) -> Void)?
-        override func viewDidMoveToWindow() {
-            super.viewDidMoveToWindow()
-            if let window { onWindow?(window) }
-        }
-    }
-
-    func makeNSView(context: Context) -> Reader {
-        let v = Reader()
-        v.onWindow = onWindow
-        return v
-    }
-
-    func updateNSView(_ view: Reader, context: Context) {}
-}
-
-private struct SimilarSetup: View {
     @EnvironmentObject var model: SimilarModel
+    @State private var dropping = false
 
     var body: some View {
-        VStack(spacing: 18) {
-            VStack(spacing: 6) {
-                Text("Find Similar Photos & Videos").font(.title.bold())
-                Text("Finds copies that look the same, even in another size, quality or format.")
-                    .foregroundStyle(.secondary)
-            }
-            Picker("Look for", selection: $model.kind) {
-                Text("Photos").tag(MediaKind.photos)
-                Text("Videos").tag(MediaKind.videos)
-            }
-            .pickerStyle(.segmented)
-            .frame(width: 260)
-
-            VStack(alignment: .leading, spacing: 0) {
-                if model.folders.isEmpty {
-                    Text("Add the folders or drives to compare. Everything inside them is searched.")
-                        .foregroundStyle(.secondary)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else {
-                    List(model.folders, id: \.self) { path in
-                        HStack {
-                            Image(systemName: "folder").foregroundStyle(.tint)
-                            Text(Paths.display(path)).lineLimit(1).truncationMode(.middle).help(path)
-                            Spacer()
-                            Button { model.folders.removeAll { $0 == path } } label: {
-                                Image(systemName: "minus.circle")
-                            }
-                            .buttonStyle(.borderless)
-                            .help("Don't search this folder")
-                            .accessibilityLabel("Remove \(path)")
+        ScrollView {
+            VStack(alignment: .leading, spacing: 24) {
+                Text("Find similar photos and videos").font(.system(size: 28, weight: .bold))
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Look in").fontWeight(.semibold)
+                    VStack(alignment: .leading, spacing: 0) {
+                        choice("Pictures folder", .pictures) { model.place = .pictures }
+                        Divider()
+                        choice("Home folder", .home) { model.place = .home }
+                        Divider()
+                        choice(otherLabel, .other) {
+                            if model.otherFolders.isEmpty { model.addFolders() } else { model.place = .other }
                         }
+                        if model.place == .other { otherFolders }
                     }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 4)
+                    .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 12))
                 }
-            }
-            .frame(width: 520, height: 170)
-            .overlay(RoundedRectangle(cornerRadius: 6).stroke(.separator))
-
-            Toggle("A folder is on a hard disk (reads 2 files at once)", isOn: $model.hardDisk)
-            HStack(spacing: 12) {
-                Button("Add Folders…") { model.addFolders() }
-                Button("Search") { model.search() }
+                HStack(spacing: 16) {
+                    Button { app.findSimilar(in: model.folders) } label: {
+                        Text("Find Similar").fontWeight(.semibold).padding(.horizontal, 6)
+                    }
                     .buttonStyle(.borderedProminent)
                     .keyboardShortcut(.defaultAction)
-                    .disabled(model.folders.isEmpty)
+                    .controlSize(.extraLarge)
+                    Text("Nothing is deleted until you select files and confirm.")
+                        .font(.callout).foregroundStyle(.secondary)
+                }
             }
-            .controlSize(.large)
+            .frame(maxWidth: 520)
+            .padding(.horizontal, 24)
+            .padding(.vertical, 32)
+            .frame(maxWidth: .infinity)
         }
-        .padding(30)
+        .defaultScrollAnchor(.center, for: .alignment)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .contentShape(Rectangle())
+        .dropDestination(for: URL.self) { urls, _ in
+            let folders = Folders.among(urls)
+            model.add(folders)
+            return !folders.isEmpty
+        } isTargeted: { dropping = $0 }
+        .overlay {
+            if dropping { Rectangle().strokeBorder(Color.accentColor, lineWidth: 3).allowsHitTesting(false) }
+        }
     }
-}
 
-private struct SimilarProgress: View {
-    @EnvironmentObject var model: SimilarModel
-
-    var body: some View {
-        let p = model.progress
-        VStack(spacing: 14) {
-            Text(p.stage.rawValue).font(.title3)
-            if p.total > 0 {
-                ProgressView(value: Double(min(p.done, p.total)), total: Double(p.total)).frame(width: 360)
-                Text("\(Fmt.count(min(p.done, p.total))) of \(Fmt.count(p.total))")
-                    .monospacedDigit().foregroundStyle(.secondary)
-            } else {
-                ProgressView().controlSize(.large)
-            }
-            Button("Cancel") { model.cancel() }
-                .keyboardShortcut(.cancelAction)
+    private var otherLabel: String {
+        switch model.otherFolders.count {
+        case 0: return "Another folder…"
+        case 1: return "Another folder"
+        default: return "\(model.otherFolders.count) other folders"
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private func choice(_ title: String, _ place: SimilarModel.Place, pick: @escaping () -> Void) -> some View {
+        let on = model.place == place
+        return Button(action: pick) {
+            HStack(spacing: 12) {
+                Image(systemName: on ? "largecircle.fill.circle" : "circle")
+                    .font(.system(size: 17))
+                    .foregroundStyle(on ? Color.accentColor : Color.secondary)
+                Text(title).font(.system(size: 15))
+                Spacer()
+            }
+            .frame(height: 44)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(on ? .isSelected : [])
+    }
+
+    private var otherFolders: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            ForEach(model.otherFolders, id: \.self) { path in
+                HStack {
+                    Text(Paths.display(path)).lineLimit(1).truncationMode(.middle).help(path)
+                    Spacer()
+                    Button { model.removeFolder(path) } label: { Image(systemName: "minus.circle") }
+                        .buttonStyle(.borderless)
+                        .help("Don't search this folder")
+                        .accessibilityLabel("Remove \(path)")
+                }
+            }
+            Button("Add Folder…") { model.addFolders() }.buttonStyle(.link)
+        }
+        .font(.callout)
+        .padding(.leading, 30)
+        .padding(.bottom, 12)
     }
 }
 
 // MARK: - Results
 
-private struct SimilarResults: View {
+struct SimilarResults: View {
     @EnvironmentObject var model: SimilarModel
     @State private var showSkipped = false
 
@@ -293,7 +276,7 @@ private struct SimilarResults: View {
             header.padding(10)
             Divider()
             if model.review.groups.isEmpty {
-                Text(model.report.groups.isEmpty ? "No similar \(noun) found." : "No more groups to review.")
+                Text(model.report.groups.isEmpty ? "No similar photos or videos found." : "No more groups to review.")
                     .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
@@ -320,22 +303,19 @@ private struct SimilarResults: View {
         }
     }
 
-    private var noun: String { model.searchedKind == .photos ? "photos" : "videos" }
-
     private var header: some View {
         HStack(spacing: 14) {
             let groups = model.review.groups
             let extra = groups.reduce(0) { $0 + $1.items.count - 1 }
             Text("\(Fmt.count(groups.count)) groups · \(Fmt.count(extra)) extra copies · \(Fmt.bytes(groups.reduce(0) { $0 + $1.extraBytes }))")
                 .bold()
-            Text("\(Fmt.count(model.report.compared)) \(noun) compared").foregroundStyle(.secondary)
+            Text("\(Fmt.count(model.report.compared)) photos and videos compared").foregroundStyle(.secondary)
             if skippedCount > 0 {
                 Button("\(Fmt.count(skippedCount)) skipped") { showSkipped = true }
                     .buttonStyle(.link)
                     .popover(isPresented: $showSkipped) { SkippedList(report: model.report) }
             }
             Spacer()
-            Button("New Search") { model.newSearch() }
         }
         .lineLimit(1)
     }

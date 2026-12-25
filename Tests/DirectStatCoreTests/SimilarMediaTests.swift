@@ -163,7 +163,7 @@ final class SimilarMediaTests: XCTestCase {
         try Data(repeating: 1, count: 5000).write(to: dir.appendingPathComponent("b/film.mkv"))
 
         var options = SimilarOptions()
-        options.kind = .videos
+        options.kinds = [.videos]
         // The second folder is inside the first: nothing may be listed twice.
         let folders = [dir.path, dir.path + "/b"]
         let found = await Task.detached { [options] in SimilarFinder(options: options).run(folders: folders) }.value
@@ -177,5 +177,35 @@ final class SimilarMediaTests: XCTestCase {
         let group = try XCTUnwrap(report.groups.first)
         XCTAssertEqual((group.best.path as NSString).lastPathComponent, "original.mov")
         XCTAssertEqual(group.copies.map { ($0.file.path as NSString).lastPathComponent }, ["small.mp4"])
+
+        // Photos and videos in one search, each compared to its own kind.
+        try save(picture(seed: 1, width: 1280, height: 720), "a/photo.png", type: .png)
+        try save(picture(seed: 1, width: 640, height: 360), "b/photo.jpg", type: .jpeg)
+        options.kinds = [.photos, .videos]
+        options.useVision = false
+        let finder = SimilarFinder(options: options)
+        let both = await Task.detached { finder.run(folders: folders) }.value
+        XCTAssertEqual(both?.compared, 5)
+        XCTAssertEqual(Set(both?.groups.map { ($0.best.path as NSString).lastPathComponent } ?? []),
+                       ["original.mov", "photo.png"])
+        XCTAssertEqual(finder.progress.itemsRead, 6, "the broken video counts as read")
+    }
+
+    func testSkipsAppDataButNotCloudDrives() throws {
+        for name in ["Pictures/a.png", "Library/Caches/b.png", "Library/c.png",
+                     "Library/Mobile Documents/d.png", "Library/CloudStorage/Box/e.png"] {
+            try save(picture(seed: 1, width: 300, height: 300), name, type: .png)
+        }
+        func names(in folder: String) throws -> Set<String> {
+            let result = try XCTUnwrap(DiskScanner(path: folder).run())
+            var found: [MediaKind: [MediaFile]] = [:]
+            var seen: Set<SimilarFinder.FileKey> = [], report = SimilarReport()
+            SimilarFinder().collect(result, into: &found, seen: &seen, report: &report,
+                                    appData: DiskScanner.resolveRoot(dir.path).path + "/Library")
+            return Set((found[.photos] ?? []).map { ($0.path as NSString).lastPathComponent })
+        }
+        XCTAssertEqual(try names(in: dir.path), ["a.png", "d.png", "e.png"])
+        // Asked for explicitly: search all of it.
+        XCTAssertEqual(try names(in: dir.path + "/Library"), ["b.png", "c.png", "d.png", "e.png"])
     }
 }

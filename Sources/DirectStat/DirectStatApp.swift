@@ -5,37 +5,44 @@ import SwiftUI
 struct DirectStatApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
     @StateObject private var model = AppModel()
-    @StateObject private var similar = SimilarModel()
 
     var body: some Scene {
         Window("DirectStat", id: "main") {
             ContentView()
                 .environmentObject(model)
+                .environmentObject(model.similar)
         }
         .defaultSize(width: 1280, height: 820)
         .commands {
             CommandGroup(replacing: .newItem) {
-                Button("Scan Whole Disk") { model.scanDisk() }
+                Button("Scan Whole Disk") { model.scan(.disk) }
                     .keyboardShortcut("n", modifiers: [.command, .shift])
-                Button("Scan Home Folder") { model.scanHome() }
+                    .disabled(model.isScanning)
+                Button("Scan Home Folder") { model.scan(.home) }
                     .keyboardShortcut("h", modifiers: [.command, .shift])
-                Button("Scan Folder…") { model.chooseFolder() }
+                    .disabled(model.isScanning)
+                Button("Choose Folder…") { model.chooseFolder() }
                     .keyboardShortcut("o")
-                Button("Rescan") { model.rescan() }
-                    .keyboardShortcut("r")
-                    .disabled(model.result == nil)
+                    .disabled(model.isScanning)
+                Button("Find Similar Photos and Videos…") { model.openSimilarSetup() }
+                    .disabled(model.isScanning)
                 Divider()
-                FindSimilarButton()
+                Button("Scan Again") { model.scanAgain() }
+                    .keyboardShortcut("r")
+                    .disabled(!model.isShowingResults)
+                Button("Back") { model.goBack() }
+                    .keyboardShortcut("[")
+                    .disabled(model.screen == .start)
             }
             CommandMenu("Item") {
                 Button("Reveal in Finder") { model.reveal(model.selectedItems) }
                     .keyboardShortcut("r", modifiers: [.command, .shift])
-                    .disabled(model.selectedItems.isEmpty || model.similarWindowIsKey)
+                    .disabled(model.selectedItems.isEmpty)
                 Button(model.selectedItems.count > 1 ? "Copy Paths" : "Copy Path") {
                     model.copyPaths(model.selectedItems)
                 }
                     .keyboardShortcut("c", modifiers: [.command, .shift])
-                    .disabled(model.selectedItems.isEmpty || model.similarWindowIsKey)
+                    .disabled(model.selectedItems.isEmpty)
                 Button("Select Parent Folder") { model.selectParent() }
                     .keyboardShortcut(.upArrow, modifiers: .command)
                     .disabled(model.selection?.parentDir == nil)
@@ -51,25 +58,22 @@ struct DirectStatApp: App {
                     model.delete(model.selectedItems, permanently: false)
                 }
                     .keyboardShortcut(.delete, modifiers: .command)
-                    .disabled(!model.canDelete(model.selectedItems) || model.similarWindowIsKey)
+                    .disabled(!model.canDelete(model.selectedItems))
                 Button(model.deleteTitle(model.selectedItems, permanently: true)) {
                     model.delete(model.selectedItems, permanently: true)
                 }
                     .keyboardShortcut(.delete, modifiers: [.command, .option])
-                    .disabled(!model.canDelete(model.selectedItems) || model.similarWindowIsKey)
+                    .disabled(!model.canDelete(model.selectedItems))
             }
         }
-
-        Window("Similar Photos & Videos", id: SimilarModel.windowID) {
-            SimilarView()
-                .environmentObject(similar)
-                .environmentObject(model)
-        }
-        .defaultSize(width: 980, height: 720)
     }
 }
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
+    func applicationWillFinishLaunching(_ notification: Notification) {
+        NSWindow.allowsAutomaticWindowTabbing = false
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         // Needed when launched as a bare binary (swift run) instead of an .app.
         NSApp.setActivationPolicy(.regular)
@@ -100,5 +104,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
     #endif
 
-    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
+    // Results live in memory, so closing the window keeps the app running.
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
+
+    /// A click on the Dock icon brings the closed window back.
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
+        if hasVisibleWindows || MainWindow.window == nil { return true }
+        MainWindow.show()
+        return false
+    }
 }

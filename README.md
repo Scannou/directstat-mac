@@ -25,6 +25,7 @@ and Intel.
 - **Largest Files** and **File Types** tabs
 - **Similar photos and videos**: finds copies in another size, quality or format across folders and drives.
   Compare them side by side, tick the extra ones and move them to the Trash. One file of every group always stays
+- **One window**: results stay in memory until you quit, so you can go back and open them again without a rescan
 - **Not in this scan**: on whole-disk scans, shows used space no folder accounts for (snapshots, system, no access)
 - Move to Trash (Delete key) or delete permanently, with the tree and treemap updated in place.
   ⌘-click or ⇧-click to select several items and delete them in one go
@@ -96,7 +97,7 @@ Each group lists the best copy first (most pixels, then largest file). It only r
 - **Not found**: cropped or rotated photos, trimmed videos, versions with added black bars
 - **Check before deleting**: burst shots, fixed-camera recordings and slideshows can match by mistake.
   Only copies marked `identical` are the same byte for byte
-- **Skipped**: files that are only in iCloud, and formats macOS can't read, such as MKV and WebM.
+- **Skipped**: files that are only in iCloud, app data in `~/Library` (except cloud drives), and formats macOS can't read, such as MKV and WebM.
   `--show-skipped` lists unreadable and unsupported files with the reason
 
 `directstat-cli similar --help` shows all options, including the match limits. For a hard disk, try `--threads 2`.

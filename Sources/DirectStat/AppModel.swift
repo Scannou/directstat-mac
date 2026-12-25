@@ -2,17 +2,52 @@ import AppKit
 import DirectStatCore
 import SwiftUI
 
+/// What a scan covers.
+enum Target: Equatable {
+    case disk, home, similar
+    case folder(String)
+
+    /// Results are kept per slot: a scan of another folder replaces the last one.
+    enum Slot { case disk, home, folder }
+
+    var slot: Slot? {
+        switch self {
+        case .disk: return .disk
+        case .home: return .home
+        case .folder: return .folder
+        case .similar: return nil
+        }
+    }
+}
+
+enum Screen: Equatable {
+    case start
+    case scanning(Target)
+    case results(Target)
+    case similarSetup
+}
+
+/// A finished scan of a folder tree, kept until the app quits.
+struct ScanSession {
+    let target: Target
+    let result: ScanResult
+    let finishedAt: Date
+    var hogs: [Hog]
+    var largestFiles: [ItemRef]
+}
+
 @MainActor
 final class AppModel: ObservableObject {
-    enum Phase { case welcome, scanning, results }
-
-    @Published private(set) var phase: Phase = .welcome
+    @Published private(set) var screen: Screen = .start
     @Published private(set) var progress = ScanProgress()
-    @Published private(set) var scanPath = ""
-    @Published private(set) var result: ScanResult?
-    @Published private(set) var hogs: [Hog] = []
-    @Published private(set) var largestFiles: [ItemRef] = []
+    @Published private var sessions: [Target.Slot: ScanSession] = [:]
+    /// The startup disk, for the start screen.
+    @Published private(set) var disk: VolumeInfo?
+    /// The disk that holds the shown results.
     @Published private(set) var volume: VolumeInfo?
+    @Published private(set) var accessMissing = false
+    /// The user went to System Settings to turn on Full Disk Access.
+    @Published private(set) var accessRequested = false
     /// Bumped whenever the tree changes (an item was deleted).
     @Published private(set) var revision = 0
     /// Folders whose contents changed in the last deletion.
@@ -34,29 +69,22 @@ final class AppModel: ObservableObject {
     /// Folder the treemap is zoomed into. Nil means the scan root.
     @Published var zoomRoot: DirNode?
 
+    let similar = SimilarModel()
     private var scanner: DiskScanner?
     private var timer: Timer?
     private var keyMonitor: Any?
-    /// The window for similar photos. Delete commands of the folder tree must
-    /// not fire while it is in front.
-    weak var similarWindow: NSWindow?
-    @Published private(set) var similarWindowIsKey = false
 
     init() {
-        volume = VolumeInfo.forPath("/")
+        refreshSystemState()
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             let key = event.keyCode, flags = event.modifierFlags
             let handled = MainActor.assumeIsolated { self?.handleDeleteKey(key, flags) ?? false }
             return handled ? nil : event
         }
-        for name in [NSWindow.didBecomeKeyNotification, NSWindow.didResignKeyNotification] {
-            NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
-                MainActor.assumeIsolated {
-                    guard let self else { return }
-                    let isKey = self.isSimilarWindowInFront
-                    if self.similarWindowIsKey != isKey { self.similarWindowIsKey = isKey }
-                }
-            }
+        NotificationCenter.default.addObserver(
+            forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.refreshSystemState() }
         }
         #if DEBUG
         // Dev aid: `DirectStat --scan <path>` starts scanning right away.
@@ -65,47 +93,142 @@ final class AppModel: ObservableObject {
         let args = CommandLine.arguments
         if let i = args.firstIndex(of: "--scan"), i + 1 < args.count {
             let path = args[i + 1]
-            DispatchQueue.main.async { self.startScan(path) }
+            DispatchQueue.main.async { self.scan(path == "/" ? .disk : .folder(path)) }
         }
         #endif
     }
 
-    private var isSimilarWindowInFront: Bool {
-        guard let w = similarWindow else { return false }
-        return NSApp.keyWindow === w
+    // MARK: Shown results
+
+    func session(_ slot: Target.Slot) -> ScanSession? { sessions[slot] }
+
+    /// The results on screen, if they are a folder tree.
+    private var shown: ScanSession? {
+        guard case .results(let target) = screen, let slot = target.slot else { return nil }
+        return sessions[slot]
     }
 
+    var result: ScanResult? { shown?.result }
+    var hogs: [Hog] { shown?.hogs ?? [] }
+    var largestFiles: [ItemRef] { shown?.largestFiles ?? [] }
     var treemapRoot: DirNode? { zoomRoot ?? result?.root }
 
-    // MARK: Scanning
+    var diskName: String { disk?.name ?? "Macintosh HD" }
 
-    func scanDisk() { startScan("/") }
-    func scanHome() { startScan(NSHomeDirectory()) }
-
-    func chooseFolder() {
-        let panel = NSOpenPanel()
-        panel.canChooseDirectories = true
-        panel.canChooseFiles = false
-        panel.allowsMultipleSelection = false
-        panel.prompt = "Scan"
-        panel.message = "Choose a folder or disk to scan"
-        if panel.runModal() == .OK, let url = panel.url {
-            startScan(url.path)
+    func name(of target: Target) -> String {
+        switch target {
+        case .disk: return diskName
+        case .home: return "Home folder"
+        case .similar: return "Similar photos and videos"
+        case .folder(let path): return FileManager.default.displayName(atPath: path)
         }
     }
 
-    func rescan() {
-        if let r = result { startScan(r.rootPath) }
+    var title: String {
+        switch screen {
+        case .start: return "DirectStat"
+        case .similarSetup: return name(of: .similar)
+        case .scanning(let t), .results(let t): return name(of: t)
+        }
     }
 
-    func startScan(_ path: String) {
-        scanner?.cancel()
+    var subtitle: String {
+        switch screen {
+        case .start, .similarSetup: return ""
+        case .scanning: return "Scanning…"
+        case .results(.similar): return similar.finishedAt.map { "Scanned at \(Fmt.time($0))" } ?? ""
+        case .results:
+            return shown.map { "\(Fmt.bytes($0.result.root.size)), scanned at \(Fmt.time($0.finishedAt))" } ?? ""
+        }
+    }
+
+    // MARK: Screens
+
+    var isScanning: Bool { if case .scanning = screen { return true } else { return false } }
+    var isShowingResults: Bool { if case .results = screen { return true } else { return false } }
+
+    /// One scan at a time, and none while files are being deleted.
+    private var canStartScan: Bool {
+        !isScanning && busyMessage == nil && !similar.isTrashing
+    }
+
+    private func go(_ next: Screen) {
+        // Menu commands act on the selection, so it must not outlive its screen.
+        selection = nil
+        zoomRoot = nil
+        MainWindow.keepingFrame { screen = next }
+    }
+
+    /// Always leads to the start screen. Stops a running scan and drops what it
+    /// found so far; earlier finished results are kept.
+    func goBack() {
+        guard screen != .start, !MainWindow.hasSheet else { return }
+        stopScan()
+        refreshSystemState()
+        go(.start)
+    }
+
+    func showResults(_ target: Target) {
+        guard !isScanning, !MainWindow.hasSheet else { return }
+        if let slot = target.slot {
+            guard let session = sessions[slot] else { return }
+            selection = nil
+            zoomRoot = nil
+            volume = VolumeInfo.forPath(session.result.rootPath)
+        } else if similar.finishedAt == nil {
+            return
+        }
+        go(.results(target))
+    }
+
+    func openSimilarSetup() {
+        guard !isScanning, !MainWindow.hasSheet else { return }
+        go(.similarSetup)
+    }
+
+    // MARK: Scanning
+
+    /// Asks for a folder. What happens with it depends on the screen.
+    func chooseFolder() {
+        if screen == .similarSetup {
+            similar.addFolders()
+        } else if canStartScan {
+            MainWindow.pickFolders(message: "Choose a folder to scan", prompt: "Scan") { [weak self] in
+                // Not `scan`: the picker's sheet may still be closing.
+                self?.startScan(.folder($0[0]))
+            }
+        }
+    }
+
+    func scanAgain() {
+        guard case .results(let target) = screen else { return }
+        if target == .similar { findSimilar(in: similar.searchedFolders) } else { scan(target) }
+    }
+
+    func findSimilar(in folders: [String]) {
+        guard canStartScan, !MainWindow.hasSheet, !folders.isEmpty else { return }
+        go(.scanning(.similar))
+        similar.search(folders) { [weak self] in self?.go(.results(.similar)) }
+    }
+
+    func scan(_ target: Target) {
+        if !MainWindow.hasSheet { startScan(target) }
+    }
+
+    private func startScan(_ target: Target) {
+        let path: String
+        switch target {
+        case .disk: path = "/"
+        case .home: path = NSHomeDirectory()
+        case .folder(let p): path = p
+        case .similar: return
+        }
+        guard canStartScan else { return }
+        disk = VolumeInfo.forPath("/")
         let s = DiskScanner(path: path)
         scanner = s
-        scanPath = s.rootPath
         progress = ScanProgress()
-        phase = .scanning
-        timer?.invalidate()
+        go(.scanning(target))
         timer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self, let s = self.scanner else { return }
@@ -113,39 +236,47 @@ final class AppModel: ObservableObject {
             }
         }
         Task.detached(priority: .userInitiated) {
-            let r = s.run()
-            let hogs = r.map { HogFinder.find(in: $0) } ?? []
-            let files = r.map { Queries.largestFiles(in: $0.root, limit: 300) } ?? []
+            guard let r = s.run() else { return }
+            let hogs = HogFinder.find(in: r)
+            let files = Queries.largestFiles(in: r.root, limit: 300)
             await MainActor.run {
-                self.finishScan(s, r, hogs, files)
+                // Cancelled in the meantime.
+                guard self.scanner === s, let slot = target.slot else { return }
+                self.stopScan()
+                self.sessions[slot] = ScanSession(target: target, result: r, finishedAt: Date(),
+                                                  hogs: hogs, largestFiles: files)
+                self.selection = nil
+                self.zoomRoot = nil
+                self.volume = VolumeInfo.forPath(r.rootPath)
+                self.go(.results(target))
             }
         }
     }
 
-    private func finishScan(_ s: DiskScanner, _ r: ScanResult?, _ hogs: [Hog], _ files: [ItemRef]) {
-        guard scanner === s else { return }
-        scanner = nil
-        timer?.invalidate()
-        timer = nil
-        guard let r else {
-            phase = result == nil ? .welcome : .results
-            return
-        }
-        selection = nil
-        zoomRoot = nil
-        result = r
-        self.hogs = hogs
-        largestFiles = files
-        volume = VolumeInfo.forPath(r.rootPath)
-        phase = .results
-    }
-
-    func cancelScan() {
+    private func stopScan() {
         scanner?.cancel()
         scanner = nil
         timer?.invalidate()
         timer = nil
-        phase = result == nil ? .welcome : .results
+        similar.cancel()
+    }
+
+    // MARK: System state
+
+    private func refreshSystemState() {
+        disk = VolumeInfo.forPath("/")
+        checkAccess()
+    }
+
+    func checkAccess() {
+        accessMissing = FullDiskAccess.isMissing()
+        if !accessMissing { accessRequested = false }
+    }
+
+    func openFullDiskAccessSettings() {
+        accessRequested = true
+        let url = "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles"
+        if let u = URL(string: url) { NSWorkspace.shared.open(u) }
     }
 
     // MARK: Navigation
@@ -165,9 +296,8 @@ final class AppModel: ObservableObject {
         // Only in the main window, not in an alert, panel or sheet.
         guard deleteKeys.contains(key),
               flags.intersection([.command, .option, .control, .shift]).isEmpty,
-              phase == .results, NSApp.modalWindow == nil,
-              let window = NSApp.keyWindow, window === NSApp.mainWindow, window !== similarWindow,
-              window.attachedSheet == nil,
+              NSApp.modalWindow == nil,
+              let window = NSApp.keyWindow, window === MainWindow.window, window.attachedSheet == nil,
               !(window.firstResponder is NSText),
               canDelete(selectedItems) else { return false }
         delete(selectedItems, permanently: false)
@@ -223,11 +353,6 @@ final class AppModel: ObservableObject {
         NSPasteboard.general.setString(paths.joined(separator: "\n"), forType: .string)
     }
 
-    func openFullDiskAccessSettings() {
-        let url = "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles"
-        if let u = URL(string: url) { NSWorkspace.shared.open(u) }
-    }
-
     func canDelete(_ ref: ItemRef?) -> Bool {
         guard let ref, let result, busyMessage == nil else { return false }
         return ref != .dir(result.root) && ref.hasExactPath
@@ -250,7 +375,7 @@ final class AppModel: ObservableObject {
     /// Items inside another selected folder go with that folder.
     func delete(_ refs: [ItemRef], permanently: Bool) {
         let items = ItemRef.outermost(refs)
-        guard !isSimilarWindowInFront, canDelete(items), let result else { return }
+        guard !MainWindow.hasSheet, canDelete(items), let result else { return }
         let trash = NSHomeDirectory() + "/.Trash/"
         // Items already in the Trash can only be deleted for good.
         let permanent = permanently || items.contains { Paths.withoutDataVolume($0.path).hasPrefix(trash) }
@@ -278,8 +403,13 @@ final class AppModel: ObservableObject {
         alert.addButton(withTitle: permanent ? "Delete" : "Move to Trash")
         alert.addButton(withTitle: "Cancel")
         if permanent { alert.buttons[0].hasDestructiveAction = true }
-        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        MainWindow.present(alert) { [weak self] confirmed in
+            guard confirmed, let self, self.result === result else { return }
+            self.startDeleting(items, permanent: permanent, in: result)
+        }
+    }
 
+    private func startDeleting(_ items: [ItemRef], permanent: Bool, in result: ScanResult) {
         let what = items.count == 1 ? items[0].name : "\(items.count) items"
         busyMessage = permanent ? "Deleting \(what)…" : "Moving \(what) to the Trash…"
         let jobs = items.map { DeleteJob(ref: $0, name: $0.name, path: $0.path, isDirectory: $0.isDirectory) }
@@ -316,13 +446,16 @@ final class AppModel: ObservableObject {
                     a.messageText = "Couldn't delete \(failed.count) items"
                     a.informativeText = failed.prefix(8).map { "\($0.name): \($0.reason)" }.joined(separator: "\n\n")
                 }
-                a.runModal()
+                MainWindow.present(a)
             }
         }
     }
 
     private func applyRemoval(_ refs: [ItemRef], in result: ScanResult) {
-        guard result === self.result, !refs.isEmpty else { return }
+        // The user may have left the results, or scanned again.
+        guard !refs.isEmpty, let slot = sessions.first(where: { $0.value.result === result })?.key,
+              var session = sessions[slot] else { return }
+        let isShown = result === self.result
         let removedDirs = refs.compactMap { ref -> DirNode? in
             if case .dir(let d) = ref { return d }
             return nil
@@ -330,29 +463,32 @@ final class AppModel: ObservableObject {
         func underRemovedDir(_ d: DirNode) -> Bool {
             removedDirs.contains { $0 === d || $0.isAncestor(of: d) }
         }
-        if let z = zoomRoot, underRemovedDir(z) { zoomRoot = nil }
-        selection = nil
+        if isShown {
+            if let z = zoomRoot, underRemovedDir(z) { zoomRoot = nil }
+            selection = nil
+        }
         changedDirs = refs.compactMap(\.parentDir)
         // File rows in a changed folder shift index; drop them until the
         // list is rebuilt below so no row points at the wrong file.
         let changed = Set(changedDirs.map(ObjectIdentifier.init))
-        largestFiles.removeAll { r in
+        session.largestFiles.removeAll { r in
             let d = r.containingDir
             return changed.contains(ObjectIdentifier(d)) || underRemovedDir(d)
         }
         for d in removedDirs {
-            hogs = hogs.compactMap { $0.removing(under: d) }
+            session.hogs = session.hogs.compactMap { $0.removing(under: d) }
         }
+        sessions[slot] = session
         result.remove(refs)
         revision += 1
-        volume = VolumeInfo.forPath(result.rootPath)
+        if isShown { volume = VolumeInfo.forPath(result.rootPath) }
         Task.detached(priority: .utility) {
             let hogs = HogFinder.find(in: result)
             let files = Queries.largestFiles(in: result.root, limit: 300)
             await MainActor.run {
-                guard result === self.result else { return }
-                self.hogs = hogs
-                self.largestFiles = files
+                guard self.sessions[slot]?.result === result else { return }
+                self.sessions[slot]?.hogs = hogs
+                self.sessions[slot]?.largestFiles = files
             }
         }
     }
@@ -385,6 +521,11 @@ enum Fmt {
     /// "Today at 14:05", "12 Mar 2024 at 09:30"; empty if unknown.
     static func date(_ d: Date?) -> String {
         d.map { dateFormatter.string(from: $0) } ?? ""
+    }
+
+    /// "12:31", with the date if it wasn't today.
+    static func time(_ d: Date) -> String {
+        d.formatted(date: Calendar.current.isDateInToday(d) ? .omitted : .abbreviated, time: .shortened)
     }
 
     static func percent(_ part: Int64, of whole: Int64) -> String {

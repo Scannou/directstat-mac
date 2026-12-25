@@ -37,7 +37,7 @@ func runSimilar(_ arguments: [String]) -> Never {
     }
     while let a = args.next() {
         switch a {
-        case "--videos": options.kind = .videos
+        case "--videos": options.kinds = [.videos]
         case "--top": top = number(a, atLeast: 0)
         case "--threads": options.threads = number(a, atLeast: 1)
         case "--min-side": options.minSide = number(a, atLeast: 1)
@@ -76,7 +76,7 @@ func runSimilar(_ arguments: [String]) -> Never {
     ticker.cancel()
     if showProgress { FileHandle.standardError.write("\r\u{1B}[K".data(using: .utf8)!) }
 
-    printReport(report, kind: options.kind, top: top, showSkipped: showSkipped)
+    printReport(report, kind: options.kinds[0], top: top, showSkipped: showSkipped)
     exit(0)
 }
 

@@ -3,126 +3,37 @@ import SwiftUI
 
 struct ContentView: View {
     @EnvironmentObject var model: AppModel
+    // The subtitle shows when the similar photos were scanned.
+    @EnvironmentObject var similar: SimilarModel
 
     var body: some View {
         Group {
-            switch model.phase {
-            case .welcome: WelcomeView()
-            case .scanning: ScanningView()
+            switch model.screen {
+            case .start: StartView()
+            case .scanning(let target): ScanningView(target: target)
+            case .results(.similar): SimilarResults()
             case .results: ResultsView()
+            case .similarSetup: SimilarSetup()
             }
         }
-        .frame(minWidth: 960, minHeight: 620)
-        .navigationTitle(model.phase == .results ? (model.result?.displayName ?? "DirectStat") : "DirectStat")
-    }
-}
-
-// MARK: - Welcome
-
-struct WelcomeView: View {
-    @EnvironmentObject var model: AppModel
-
-    var body: some View {
-        VStack(spacing: 22) {
-            Image(systemName: "square.grid.3x3.square")
-                .font(.system(size: 60, weight: .light))
-                .foregroundStyle(.tint)
-            VStack(spacing: 6) {
-                Text("DirectStat").font(.largeTitle.bold())
-                Text("See what's filling your disk, folder by folder.")
-                    .foregroundStyle(.secondary)
-            }
-            if let v = model.volume {
-                DiskBar(volume: v).frame(width: 420)
-            }
-            HStack(spacing: 12) {
-                Button { model.scanDisk() } label: {
-                    Label("Scan Whole Disk", systemImage: "internaldrive")
-                }
-                .buttonStyle(.borderedProminent)
-                Button { model.scanHome() } label: {
-                    Label("Scan Home Folder", systemImage: "house")
-                }
-                Button { model.chooseFolder() } label: {
-                    Label("Choose Folder…", systemImage: "folder")
+        .frame(minWidth: 960, maxWidth: .infinity, minHeight: 620, maxHeight: .infinity)
+        .navigationTitle(model.title)
+        .navigationSubtitle(model.subtitle)
+        .toolbar {
+            if model.screen != .start {
+                ToolbarItem(placement: .navigation) {
+                    Button { model.goBack() } label: { Label("Back", systemImage: "chevron.left") }
+                        .help("Back to start (⌘[)")
                 }
             }
-            .controlSize(.large)
-            FindSimilarButton()
-            Text("To see every folder, give DirectStat Full Disk Access in System Settings › Privacy & Security.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-            Button("Open Full Disk Access Settings") { model.openFullDiskAccessSettings() }
-                .buttonStyle(.link)
-                .font(.caption)
-        }
-        .padding(40)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-    }
-}
-
-struct DiskBar: View {
-    let volume: VolumeInfo
-
-    var body: some View {
-        let used = Double(volume.used) / Double(max(volume.total, 1))
-        VStack(alignment: .leading, spacing: 6) {
-            GeometryReader { geo in
-                ZStack(alignment: .leading) {
-                    Capsule().fill(.quaternary)
-                    Capsule()
-                        .fill(used > 0.95 ? Color.red : used > 0.85 ? Color.orange : Color.accentColor)
-                        .frame(width: geo.size.width * used)
+            if model.isShowingResults {
+                ToolbarItem(placement: .primaryAction) {
+                    Button("Scan Again") { model.scanAgain() }
+                        .help("Scan the same place again (⌘R)")
                 }
             }
-            .frame(height: 10)
-            HStack {
-                Text("\(volume.name): \(Fmt.bytes(volume.used)) used")
-                Spacer()
-                Text("\(Fmt.bytes(volume.available)) free of \(Fmt.bytes(volume.total))").bold()
-            }
-            .font(.callout)
-            if volume.purgeable > 1_000_000_000 {
-                Text("macOS can also free \(Fmt.bytes(volume.purgeable)) of purgeable space on its own.")
-                    .font(.caption).foregroundStyle(.secondary)
-            }
         }
-    }
-}
-
-// MARK: - Scanning
-
-struct ScanningView: View {
-    @EnvironmentObject var model: AppModel
-
-    var body: some View {
-        VStack(spacing: 18) {
-            ProgressView().controlSize(.large)
-            Text("Scanning \(Paths.display(model.scanPath))").font(.title3)
-            HStack(spacing: 32) {
-                stat("Files", Fmt.count(model.progress.files))
-                stat("Folders", Fmt.count(model.progress.dirs))
-                stat("Size", Fmt.bytes(model.progress.bytes))
-            }
-            Text(Paths.display(model.progress.currentPath))
-                .font(.caption.monospaced())
-                .lineLimit(1)
-                .truncationMode(.middle)
-                .foregroundStyle(.secondary)
-                .frame(maxWidth: 640)
-            Button("Cancel") { model.cancelScan() }
-                .keyboardShortcut(.cancelAction)
-        }
-        .padding(40)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-    }
-
-    private func stat(_ title: String, _ value: String) -> some View {
-        VStack(spacing: 2) {
-            Text(value).font(.title2.monospacedDigit().bold())
-            Text(title).font(.caption).foregroundStyle(.secondary)
-        }
-        .frame(minWidth: 110)
+        .background(WindowReader())
     }
 }
 
@@ -182,18 +93,6 @@ struct ResultsView: View {
             } label: { Label("Move to Trash", systemImage: "trash") }
                 .help("Move to Trash (Delete or ⌘⌫)")
                 .disabled(!model.canDelete(model.selectedItems))
-            Menu {
-                Button("Rescan") { model.rescan() }
-                Divider()
-                Button("Scan Whole Disk") { model.scanDisk() }
-                Button("Scan Home Folder") { model.scanHome() }
-                Button("Choose Folder…") { model.chooseFolder() }
-            } label: {
-                Label("New Scan", systemImage: "arrow.clockwise")
-            } primaryAction: {
-                model.rescan()
-            }
-            .help("Rescan (click) or start a new scan (hold)")
         }
     }
 }

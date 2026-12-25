@@ -150,7 +150,8 @@ public enum PerceptualHash {
 public enum MediaKind: Sendable { case photos, videos }
 
 public struct SimilarOptions: Sendable {
-    public var kind = MediaKind.photos
+    /// What to look for. Photos are only compared to photos, videos to videos.
+    public var kinds: [MediaKind] = [.photos]
     /// Most hash bits that may differ (for videos, the average per frame).
     public var maxHashDistance = 8
     /// Largest Vision feature distance that still counts as the same picture.
@@ -165,8 +166,8 @@ public struct SimilarOptions: Sendable {
     public var threads: Int?
     public init() {}
 
-    var effectiveMinSide: Int { minSide ?? (kind == .photos ? 200 : 100) }
-    var effectiveThreads: Int {
+    func effectiveMinSide(_ kind: MediaKind) -> Int { minSide ?? (kind == .photos ? 200 : 100) }
+    func effectiveThreads(_ kind: MediaKind) -> Int {
         let cores = ProcessInfo.processInfo.activeProcessorCount
         return max(1, threads ?? (kind == .photos ? cores : min(cores, 4)))
     }
@@ -189,6 +190,10 @@ public struct SimilarGroup: Sendable {
     /// Space the copies take, without those that belong to a Photos library.
     public var reclaimable: Int64 {
         copies.reduce(0) { $0 + ($1.file.inPhotosLibrary ? 0 : $1.file.allocated) }
+    }
+
+    static func byReclaimable(_ a: SimilarGroup, _ b: SimilarGroup) -> Bool {
+        a.reclaimable != b.reclaimable ? a.reclaimable > b.reclaimable : a.best.path < b.best.path
     }
 }
 
@@ -221,6 +226,17 @@ public struct SimilarReport: Sendable {
     public init() {}
 }
 
+public struct SimilarProgress: Sendable {
+    public var stage = SimilarFinder.Stage.scanning
+    /// Steps of the current stage. `total` is 0 while listing files.
+    public var done = 0
+    public var total = 0
+    /// Photos and videos read since the start.
+    public var itemsRead = 0
+    public var currentPath = ""
+    public init() {}
+}
+
 /// Finds photos or videos that look the same. Only reads files, never changes them.
 public final class SimilarFinder: @unchecked Sendable {
     public enum Stage: String, Sendable {
@@ -246,15 +262,22 @@ public final class SimilarFinder: @unchecked Sendable {
 
     private let options: SimilarOptions
     private let done = Atomic<Int>(0)
+    private let itemsRead = Atomic<Int>(0)
+    private let currentPath = Mutex<String>("")
     private let cancelled = Atomic<Bool>(false)
     private let scanner = Mutex<DiskScanner?>(nil)
     private let stage = Mutex<(stage: Stage, total: Int)>((.scanning, 0))
 
     public init(options: SimilarOptions = SimilarOptions()) { self.options = options }
 
-    public var progress: (stage: Stage, done: Int, total: Int) {
-        let s = stage.withLock { $0 }
-        return (s.stage, done.load(ordering: .relaxed), s.total)
+    public var progress: SimilarProgress {
+        var p = SimilarProgress()
+        (p.stage, p.total) = stage.withLock { $0 }
+        p.done = done.load(ordering: .relaxed)
+        p.itemsRead = itemsRead.load(ordering: .relaxed)
+        p.currentPath = p.stage == .scanning ? scanner.withLock { $0?.progress.currentPath ?? "" }
+                                             : currentPath.withLock { $0 }
+        return p
     }
 
     private func begin(_ s: Stage, total: Int) {
@@ -274,9 +297,9 @@ public final class SimilarFinder: @unchecked Sendable {
     public func run(folders: [String]) -> SimilarReport? {
         var report = SimilarReport()
 
-        var start = Date()
+        let start = Date()
         begin(.scanning, total: 0)
-        var found: [MediaFile] = []
+        var found: [MediaKind: [MediaFile]] = [:]
         var seen: Set<FileKey> = []
         for folder in folders {
             let s = DiskScanner(path: folder)
@@ -288,28 +311,39 @@ public final class SimilarFinder: @unchecked Sendable {
         }
         report.scanTime = Date().timeIntervalSince(start)
 
-        start = Date()
-        let photos = readHashes(found, report: &report)
-        if isCancelled { return nil }
-        report.compared = photos.count
-        report.hashTime = Date().timeIntervalSince(start)
+        for kind in options.kinds {
+            compare(found[kind] ?? [], kind: kind, report: &report)
+            if isCancelled { return nil }
+        }
+        report.groups.sort(by: SimilarGroup.byReclaimable)
+        return report
+    }
+
+    /// Finds the groups among files of one kind and adds them to the report.
+    private func compare(_ found: [MediaFile], kind: MediaKind, report: inout SimilarReport) {
+        var start = Date()
+        let photos = readHashes(found, kind: kind, report: &report)
+        if isCancelled { return }
+        report.compared += photos.count
+        report.hashTime += Date().timeIntervalSince(start)
 
         start = Date()
-        let candidates = filesWithMatch(photos)
-        if isCancelled { return nil }
-        report.candidates = candidates.count
-        report.compareTime = Date().timeIntervalSince(start)
+        let candidates = filesWithMatch(photos, kind: kind)
+        if isCancelled { return }
+        report.candidates += candidates.count
+        report.compareTime += Date().timeIntervalSince(start)
 
         start = Date()
-        let useVision = options.useVision && options.kind == .photos
+        let useVision = options.useVision && kind == .photos
         let prints = useVision ? featurePrints(candidates) : [:]
-        if isCancelled { return nil }
+        if isCancelled { return }
         if useVision { report.visionFailures = candidates.count - prints.count }
+        begin(.confirming, total: 0)
         let limit = options.maxVisionDistance
-        report.groups = SimilarFinder.group(candidates, maxHashDistance: Double(options.maxHashDistance)) { a, b in
+        report.groups += SimilarFinder.group(candidates, maxHashDistance: Double(options.maxHashDistance)) { a, b in
             if isCancelled { return Verdict(accepted: false) }
             let pa = candidates[a], pb = candidates[b]
-            if pa.bytes == pb.bytes, FileManager.default.contentsEqual(atPath: pa.path, andPath: pb.path) {
+            if pa.bytes == pb.bytes, self.haveSameContents(pa.path, pb.path) {
                 return Verdict(accepted: true, identical: true)
             }
             guard useVision else { return Verdict(accepted: true) }
@@ -318,35 +352,75 @@ public final class SimilarFinder: @unchecked Sendable {
                   (try? fa.computeDistance(&distance, to: fb)) != nil else { return Verdict(accepted: false) }
             return Verdict(accepted: distance <= limit, visionDistance: distance)
         }
-        report.confirmTime = Date().timeIntervalSince(start)
-        return isCancelled ? nil : report
+        report.confirmTime += Date().timeIntervalSince(start)
+    }
+
+    /// Byte-for-byte comparison that a cancel can interrupt: videos are large.
+    private func haveSameContents(_ a: String, _ b: String) -> Bool {
+        let fa = Darwin.open(a, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        guard fa >= 0 else { return false }
+        defer { close(fa) }
+        let fb = Darwin.open(b, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        guard fb >= 0 else { return false }
+        defer { close(fb) }
+        let size = 4 << 20
+        let ba = UnsafeMutableRawPointer.allocate(byteCount: size, alignment: 16)
+        let bb = UnsafeMutableRawPointer.allocate(byteCount: size, alignment: 16)
+        defer { ba.deallocate(); bb.deallocate() }
+        /// Bytes read, less than `size` only at the end. Nil on an error.
+        func fill(_ fd: Int32, _ buffer: UnsafeMutableRawPointer) -> Int? {
+            var n = 0
+            while n < size {
+                let r = read(fd, buffer + n, size - n)
+                if r < 0 { if errno == EINTR { continue }; return nil }
+                if r == 0 { break }
+                n += r
+            }
+            return n
+        }
+        while !isCancelled {
+            guard let na = fill(fa, ba), let nb = fill(fb, bb), na == nb, memcmp(ba, bb, na) == 0 else { return false }
+            if na < size { return true }
+        }
+        return false
     }
 
     // MARK: - Finding files
 
-    private struct FileKey: Hashable { let device: dev_t; let inode: UInt64 }
+    struct FileKey: Hashable { let device: dev_t; let inode: UInt64 }
 
-    private func collect(_ result: ScanResult, into photos: inout [MediaFile], seen: inout Set<FileKey>,
-                         report: inout SimilarReport) {
-        let extensions = options.kind == .photos ? SimilarFinder.photoExtensions : SimilarFinder.videoExtensions
-        let wanted = Set(result.types.filter { extensions.contains($0.ext) }.map(\.id))
-        let unsupported = options.kind == .photos ? [] : Set(
-            result.types.filter { SimilarFinder.unsupportedVideoExtensions.contains($0.ext) }.map(\.id))
+    /// `appData` is a parameter so tests can use another folder.
+    func collect(_ result: ScanResult, into found: inout [MediaKind: [MediaFile]], seen: inout Set<FileKey>,
+                 report: inout SimilarReport, appData: String = NSHomeDirectory() + "/Library") {
+        var wanted: [UInt16: MediaKind] = [:]
+        var unsupported: Set<UInt16> = []
+        for t in result.types {
+            if options.kinds.contains(.photos), SimilarFinder.photoExtensions.contains(t.ext) { wanted[t.id] = .photos }
+            guard options.kinds.contains(.videos) else { continue }
+            if SimilarFinder.videoExtensions.contains(t.ext) { wanted[t.id] = .videos }
+            if SimilarFinder.unsupportedVideoExtensions.contains(t.ext) { unsupported.insert(t.id) }
+        }
         var stack = [(node: result.root, path: result.rootPath,
                       inLibrary: result.rootPath.contains(".photoslibrary/"))]
         while let (node, path, inLibrary) = stack.popLast() {
             let base = path.hasSuffix("/") ? path : path + "/"
             let isLibrary = path.hasSuffix(".photoslibrary")
+            let isAppData = node !== result.root && Paths.withoutDataVolume(path) == appData
             for d in node.subdirs where d.exactName {
                 // The rest of a library is thumbnails and previews of the originals.
                 if isLibrary && d.name != "originals" && d.name != "Masters" { continue }
+                // Pictures in here belong to apps (caches, Messages, Mail). Only
+                // cloud drives hold the user's own files. A search that starts
+                // inside this folder isn't affected.
+                if isAppData && d.name != "Mobile Documents" && d.name != "CloudStorage" { continue }
                 if [".Trash", ".Trashes"].contains(d.name) || d.name.hasSuffix(".app") { continue }
                 stack.append((d, base + d.name, inLibrary || isLibrary))
             }
-            if isLibrary { continue }
+            if isLibrary || isAppData { continue }
             for f in node.files where !f.name.hasPrefix("._") {
                 let isUnsupported = unsupported.contains(f.typeID)
-                guard isUnsupported || wanted.contains(f.typeID) else { continue }
+                let kind = wanted[f.typeID]
+                guard isUnsupported || kind != nil else { continue }
                 let file = base + f.name
                 var st = stat()
                 guard f.exactName, lstat(file, &st) == 0 else {
@@ -364,8 +438,9 @@ public final class SimilarFinder: @unchecked Sendable {
                 }
                 // Only in iCloud: reading it would start a download.
                 if st.st_flags & UInt32(SF_DATALESS) != 0 { report.notDownloaded += 1; continue }
-                photos.append(MediaFile(path: file, bytes: st.st_size, allocated: Int64(st.st_blocks) * 512,
-                                    modTime: st.st_mtimespec.tv_sec, inPhotosLibrary: inLibrary))
+                found[kind!, default: []].append(MediaFile(
+                    path: file, bytes: st.st_size, allocated: Int64(st.st_blocks) * 512,
+                    modTime: st.st_mtimespec.tv_sec, inPhotosLibrary: inLibrary))
             }
         }
     }
@@ -374,15 +449,17 @@ public final class SimilarFinder: @unchecked Sendable {
 
     private enum Outcome: Sendable { case ok(MediaFile), tooSmall, blank, unreadable(String) }
 
-    private func readHashes(_ found: [MediaFile], report: inout SimilarReport) -> [MediaFile] {
+    private func readHashes(_ found: [MediaFile], kind: MediaKind, report: inout SimilarReport) -> [MediaFile] {
         begin(.hashing, total: found.count)
-        let kind = options.kind, minSide = options.effectiveMinSide
-        let outcomes = parallelMap(found.count) { i -> Outcome in
+        let minSide = options.effectiveMinSide(kind)
+        let outcomes = parallelMap(found.count, threads: options.effectiveThreads(kind)) { [self] i -> Outcome in
+            currentPath.withLock { $0 = found[i].path }
+            defer { itemsRead.add(1, ordering: .relaxed) }
             switch kind {
             case .photos: return SimilarFinder.readPhoto(found[i], minSide: minSide)
             case .videos:
                 // A damaged file must not hold up the whole run.
-                return SimilarFinder.blocking(timeout: 120) {
+                return blocking(timeout: 120) {
                     await SimilarFinder.readVideo(found[i], minSide: minSide)
                 } ?? .unreadable("took longer than 2 minutes")
             }
@@ -451,7 +528,10 @@ public final class SimilarFinder: @unchecked Sendable {
         var hashes = [UInt64?](repeating: nil, count: frameCount)
         var decoded = 0
         var failure = "can't decode the video"
+        // Leaving the loop doesn't stop the decoding by itself.
+        defer { generator.cancelAllCGImageGeneration() }
         for await result in generator.images(for: times) {
+            if Task.isCancelled { return .unreadable("cancelled") }
             do {
                 let image = try result.image
                 guard let i = times.firstIndex(where: { $0 == result.requestedTime }) else { continue }
@@ -468,9 +548,10 @@ public final class SimilarFinder: @unchecked Sendable {
     }
 
     /// Waits for async work on one of our own threads (never on a Swift
-    /// concurrency thread, which this would block). Nil after `timeout` seconds.
-    private static func blocking<T: Sendable>(timeout: TimeInterval,
-                                              _ body: @escaping @Sendable () async -> T) -> T? {
+    /// concurrency thread, which this would block). Nil after `timeout` seconds
+    /// or a cancel.
+    private func blocking<T: Sendable>(timeout: TimeInterval,
+                                       _ body: @escaping @Sendable () async -> T) -> T? {
         let box = Results<T>(count: 1)
         let finished = DispatchSemaphore(value: 0)
         let task = Task.detached(priority: .userInitiated) {
@@ -478,9 +559,12 @@ public final class SimilarFinder: @unchecked Sendable {
             box.lock.withLock { box.items[0] = value }
             finished.signal()
         }
-        if finished.wait(timeout: .now() + timeout) == .timedOut {
-            task.cancel()
-            return nil
+        let deadline = Date().addingTimeInterval(timeout)
+        while finished.wait(timeout: .now() + 0.1) == .timedOut {
+            if isCancelled || Date() > deadline {
+                task.cancel()
+                return nil
+            }
         }
         return box.lock.withLock { box.items[0] }
     }
@@ -519,13 +603,13 @@ public final class SimilarFinder: @unchecked Sendable {
     // MARK: - Matching
 
     /// Files whose hashes are close to those of at least one other file.
-    private func filesWithMatch(_ photos: [MediaFile]) -> [MediaFile] {
+    private func filesWithMatch(_ photos: [MediaFile], kind: MediaKind) -> [MediaFile] {
         begin(.comparing, total: photos.count)
         let limit = options.maxHashDistance
         // Photos have a single hash. Checking it on its own first keeps the
         // comparison of every photo to every other one fast.
-        let hashes = options.kind == .photos ? photos.map { $0.hashes[0]! } : []
-        let matched = parallelMap(photos.count) { i -> Bool in
+        let hashes = kind == .photos ? photos.map { $0.hashes[0]! } : []
+        let matched = parallelMap(photos.count, threads: options.effectiveThreads(.photos)) { i -> Bool in
             if hashes.isEmpty {
                 return photos.indices.contains { j in
                     j != i && photos[i].distance(to: photos[j]).map { $0 <= Double(limit) } == true
@@ -545,7 +629,7 @@ public final class SimilarFinder: @unchecked Sendable {
 
     private func featurePrints(_ photos: [MediaFile]) -> [Int: VNFeaturePrintObservation] {
         begin(.confirming, total: photos.count)
-        let prints = parallelMap(photos.count) { i -> VNFeaturePrintObservation? in
+        let prints = parallelMap(photos.count, threads: options.effectiveThreads(.photos)) { i -> VNFeaturePrintObservation? in
             guard let source = SimilarFinder.open(photos[i].path),
                   let image = SimilarFinder.thumbnail(source, path: photos[i].path) else { return nil }
             let request = VNGenerateImageFeaturePrintRequest()
@@ -585,9 +669,7 @@ public final class SimilarFinder: @unchecked Sendable {
             }
             if !copies.isEmpty { groups.append(SimilarGroup(best: photos[i], copies: copies)) }
         }
-        return groups.sorted {
-            $0.reclaimable != $1.reclaimable ? $0.reclaimable > $1.reclaimable : $0.best.path < $1.best.path
-        }
+        return groups.sorted(by: SimilarGroup.byReclaimable)
     }
 
     // MARK: - Threads
@@ -600,12 +682,12 @@ public final class SimilarFinder: @unchecked Sendable {
 
     /// Runs `body` for 0..<count on several threads. Counts progress in `done`.
     /// After a cancel, results are missing and the caller has to drop them.
-    private func parallelMap<T>(_ count: Int, _ body: @escaping @Sendable (Int) -> T) -> [T] {
+    private func parallelMap<T>(_ count: Int, threads: Int, _ body: @escaping @Sendable (Int) -> T) -> [T] {
         let results = Results<T>(count: count)
         let next = Results<Int>(count: 1)
         next.items[0] = 0
         let group = DispatchGroup()
-        for _ in 0..<max(1, min(options.effectiveThreads, count)) {
+        for _ in 0..<max(1, min(threads, count)) {
             group.enter()
             let t = Thread { [self] in
                 while !self.isCancelled {
