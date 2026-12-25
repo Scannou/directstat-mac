@@ -7,17 +7,42 @@ import SwiftUI
 final class SimilarModel: ObservableObject {
     enum Place { case pictures, home, other }
 
+    enum Media {
+        case both, photos, videos
+
+        var kinds: [MediaKind] {
+            switch self {
+            case .both: return [.photos, .videos]
+            case .photos: return [.photos]
+            case .videos: return [.videos]
+            }
+        }
+
+        /// For use in a sentence: "Comparing photos and videos".
+        func name(or: Bool = false) -> String {
+            switch self {
+            case .both: return or ? "photos or videos" : "photos and videos"
+            case .photos: return "photos"
+            case .videos: return "videos"
+            }
+        }
+    }
+
     // What to search next.
+    @Published var media = Media.both
     @Published var place = Place.pictures
     @Published private(set) var otherFolders: [String] = []
 
     @Published private(set) var progress = SimilarProgress()
+    /// What the running search looks for.
+    @Published private(set) var searchingMedia = Media.both
 
     // The last finished search. A cancelled one leaves it alone.
     @Published private(set) var finishedAt: Date?
     @Published private(set) var report = SimilarReport()
     @Published private(set) var review = SimilarReview()
     private(set) var searchedFolders: [String] = []
+    private(set) var searchedMedia = Media.both
     @Published private(set) var isTrashing = false
 
     private var finder: SimilarFinder?
@@ -56,13 +81,14 @@ final class SimilarModel: ObservableObject {
     // MARK: Search
 
     /// Calls `finished` when done, but not after a cancel.
-    func search(_ folders: [String], finished: @escaping @MainActor () -> Void) {
+    func search(_ folders: [String], for media: Media, finished: @escaping @MainActor () -> Void) {
         cancel()
         var options = SimilarOptions()
-        options.kinds = [.photos, .videos]
+        options.kinds = media.kinds
         let f = SimilarFinder(options: options)
         finder = f
         progress = SimilarProgress()
+        searchingMedia = media
         timer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self, let f = self.finder else { return }
@@ -78,6 +104,7 @@ final class SimilarModel: ObservableObject {
                 self.report = report
                 self.review = SimilarReview(groups: report.groups)
                 self.searchedFolders = folders
+                self.searchedMedia = media
                 self.finishedAt = Date()
                 finished()
             }
@@ -176,6 +203,17 @@ struct SimilarSetup: View {
             VStack(alignment: .leading, spacing: 24) {
                 Text("Find similar photos and videos").font(.system(size: 28, weight: .bold))
                 VStack(alignment: .leading, spacing: 8) {
+                    Text("Look for").fontWeight(.semibold)
+                    Picker("Look for", selection: $model.media) {
+                        Text("Photos and Videos").tag(SimilarModel.Media.both)
+                        Text("Photos").tag(SimilarModel.Media.photos)
+                        Text("Videos").tag(SimilarModel.Media.videos)
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .controlSize(.large)
+                }
+                VStack(alignment: .leading, spacing: 8) {
                     Text("Look in").fontWeight(.semibold)
                     VStack(alignment: .leading, spacing: 0) {
                         choice("Pictures folder", .pictures) { model.place = .pictures }
@@ -192,7 +230,7 @@ struct SimilarSetup: View {
                     .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 12))
                 }
                 HStack(spacing: 16) {
-                    Button { app.findSimilar(in: model.folders) } label: {
+                    Button { app.findSimilar(model.media, in: model.folders) } label: {
                         Text("Find Similar").fontWeight(.semibold).padding(.horizontal, 6)
                     }
                     .buttonStyle(.borderedProminent)
@@ -276,7 +314,7 @@ struct SimilarResults: View {
             header.padding(10)
             Divider()
             if model.review.groups.isEmpty {
-                Text(model.report.groups.isEmpty ? "No similar photos or videos found." : "No more groups to review.")
+                Text(model.report.groups.isEmpty ? "No similar \(model.searchedMedia.name(or: true)) found." : "No more groups to review.")
                     .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
@@ -309,7 +347,7 @@ struct SimilarResults: View {
             let extra = groups.reduce(0) { $0 + $1.items.count - 1 }
             Text("\(Fmt.count(groups.count)) groups · \(Fmt.count(extra)) extra copies · \(Fmt.bytes(groups.reduce(0) { $0 + $1.extraBytes }))")
                 .bold()
-            Text("\(Fmt.count(model.report.compared)) photos and videos compared").foregroundStyle(.secondary)
+            Text("\(Fmt.count(model.report.compared)) \(model.searchedMedia.name()) compared").foregroundStyle(.secondary)
             if skippedCount > 0 {
                 Button("\(Fmt.count(skippedCount)) skipped") { showSkipped = true }
                     .buttonStyle(.link)

@@ -202,13 +202,13 @@ final class AppModel: ObservableObject {
 
     func scanAgain() {
         guard case .results(let target) = screen else { return }
-        if target == .similar { findSimilar(in: similar.searchedFolders) } else { scan(target) }
+        if target == .similar { findSimilar(similar.searchedMedia, in: similar.searchedFolders) } else { scan(target) }
     }
 
-    func findSimilar(in folders: [String]) {
+    func findSimilar(_ media: SimilarModel.Media, in folders: [String]) {
         guard canStartScan, !MainWindow.hasSheet, !folders.isEmpty else { return }
         go(.scanning(.similar))
-        similar.search(folders) { [weak self] in self?.go(.results(.similar)) }
+        similar.search(folders, for: media) { [weak self] in self?.go(.results(.similar)) }
     }
 
     func scan(_ target: Target) {

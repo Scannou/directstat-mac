@@ -9,6 +9,10 @@ page only.
 
 ## [Unreleased]
 
+### Added
+
+- Similar photos and videos: choose to look for only photos, only videos or both.
+
 ## [0.3.0] - 2026-12-25
 
 Finds similar photos and videos, and has a new start screen that keeps

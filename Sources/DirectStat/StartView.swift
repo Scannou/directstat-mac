@@ -205,7 +205,7 @@ struct ScanningView: View {
             switch target {
             case .similar:
                 let p = similar.progress
-                BigNumber(kicker: "Comparing photos and videos", number: "\(Fmt.count(p.itemsRead)) items so far", detail: "")
+                BigNumber(kicker: "Comparing \(similar.searchingMedia.name())", number: "\(Fmt.count(p.itemsRead)) items so far", detail: "")
                 pathLine(p.stage == .scanning || p.stage == .hashing ? Paths.display(p.currentPath) : "\(p.stage.rawValue)…")
             case .disk:
                 let used = model.disk?.used ?? 0
