@@ -12,6 +12,9 @@ page only.
 ### Added
 
 - Similar photos and videos: choose to look for only photos, only videos or both.
+- Similar photos and videos: "Identical Only" finds just byte-for-byte copies.
+  It is usually much faster, and also covers video formats macOS can't play. On the
+  command line: `directstat-cli similar --identical`.
 - "Remove All" clears the list of folders to compare.
 
 ### Changed

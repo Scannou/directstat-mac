@@ -2,7 +2,7 @@ import DirectStatCore
 import Foundation
 
 private let similarUsage = """
-usage: directstat-cli similar <folder>... [--videos] [--top N] [--threads N]
+usage: directstat-cli similar <folder>... [--videos] [--identical] [--top N] [--threads N]
                               [--min-side PX] [--hash-distance N] [--vision-distance X]
                               [--no-vision] [--show-skipped]
 
@@ -10,6 +10,7 @@ Finds photos (or videos) that look the same, even in another size, quality or fo
 Give several folders to compare them with each other. Only reads files.
 
   --videos             compare videos instead of photos
+  --identical          only byte-for-byte copies: much faster, the match limits don't apply
   --top N              groups to print, 0 = all (default 20)
   --threads N          files read at once (default: all cores, 4 for videos; try 2 for a hard disk)
   --min-side PX        skip files with a shorter side below this (default 200, videos 100)
@@ -38,6 +39,7 @@ func runSimilar(_ arguments: [String]) -> Never {
     while let a = args.next() {
         switch a {
         case "--videos": options.kinds = [.videos]
+        case "--identical": options.identicalOnly = true
         case "--top": top = number(a, atLeast: 0)
         case "--threads": options.threads = number(a, atLeast: 1)
         case "--min-side": options.minSide = number(a, atLeast: 1)
@@ -76,11 +78,11 @@ func runSimilar(_ arguments: [String]) -> Never {
     ticker.cancel()
     if showProgress { FileHandle.standardError.write("\r\u{1B}[K".data(using: .utf8)!) }
 
-    printReport(report, kind: options.kinds[0], top: top, showSkipped: showSkipped)
+    printReport(report, kind: options.kinds[0], identicalOnly: options.identicalOnly, top: top, showSkipped: showSkipped)
     exit(0)
 }
 
-private func printReport(_ r: SimilarReport, kind: MediaKind, top: Int, showSkipped: Bool) {
+private func printReport(_ r: SimilarReport, kind: MediaKind, identicalOnly: Bool, top: Int, showSkipped: Bool) {
     let noun = kind == .photos ? "photos" : "videos"
     let shown = top == 0 ? r.groups[...] : r.groups.prefix(top)
     for (n, g) in shown.enumerated() {
@@ -122,6 +124,10 @@ private func printReport(_ r: SimilarReport, kind: MediaKind, top: Int, showSkip
     if r.visionFailures > 0 {
         print("\(r.visionFailures) photos could not be confirmed by Vision; only identical copies of them are listed")
     }
+    if identicalOnly {
+        print(String(format: "Time: list %.1f s, read %.1f s, confirm %.1f s", r.scanTime, r.hashTime, r.confirmTime))
+        return
+    }
     let rate = r.hashTime > 0 ? Double(r.compared) / r.hashTime : 0
     print(String(format: "Time: list %.1f s, read %.1f s (%.\(kind == .photos ? 0 : 1)f \(noun)/s), compare %.1f s, confirm %.1f s",
                  r.scanTime, r.hashTime, rate, r.compareTime, r.confirmTime))
@@ -139,7 +145,7 @@ private func printSkipped(_ files: [SkippedFile], title: String) {
 private func printFile(_ p: MediaFile, tag: String, note: String) {
     let library = p.inPhotosLibrary ? "  [Photos library: delete it in Photos]" : ""
     let length = p.duration > 0 ? pad(clock(p.duration), 9) + " " : ""
-    print("  \(tag) \(pad("\(p.width)x\(p.height)", 11)) \(pad(fmt(p.bytes), 9))"
+    print("  \(tag) \(pad(p.width > 0 ? "\(p.width)x\(p.height)" : "", 11)) \(pad(fmt(p.bytes), 9))"
           + " \(length) \(Paths.withoutDataVolume(p.path))\(note)\(library)")
 }
 

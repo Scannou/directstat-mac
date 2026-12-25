@@ -93,6 +93,7 @@ The same search as in the app, without deleting:
 ```sh
 swift run -c release directstat-cli similar ~/Pictures /Volumes/Backup            # photos
 swift run -c release directstat-cli similar --videos ~/Movies /Volumes/Backup     # videos
+swift run -c release directstat-cli similar --identical ~/Pictures                # exact copies only
 ```
 
 Finds copies that look the same even in another size, quality or format, within and across the given folders.
@@ -100,6 +101,8 @@ Each group lists the best copy first (most pixels, then largest file). It only r
 
 - **Photos** are matched by a perceptual hash and confirmed with Apple's Vision framework
 - **Videos** are matched by ten frames, length and proportions
+- **Exact copies only** (`--identical`, or "Identical Only" in the app): usually much faster, because only files
+  that share their size with another one are opened. Works for every video format, MKV and WebM included
 - **Not found**: cropped or rotated photos, trimmed videos, versions with added black bars
 - **Check before deleting**: burst shots, fixed-camera recordings and slideshows can match by mistake.
   Only copies marked `identical` are the same byte for byte

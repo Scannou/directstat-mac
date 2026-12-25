@@ -205,8 +205,12 @@ struct ScanningView: View {
             switch target {
             case .similar:
                 let p = similar.progress
-                BigNumber(kicker: "Comparing \(similar.searchingMedia.name())", number: "\(Fmt.count(p.itemsRead)) items so far", detail: "")
-                pathLine(p.stage == .scanning || p.stage == .hashing ? Paths.display(p.currentPath) : "\(p.stage.rawValue)…")
+                BigNumber(kicker: similar.searching.identicalOnly
+                              ? "Looking for identical \(similar.searching.media.name())"
+                              : "Comparing \(similar.searching.media.name())",
+                          number: "\(Fmt.count(p.itemsRead)) items so far", detail: "")
+                pathLine(p.stage == .scanning || p.stage == .hashing ? Paths.display(p.currentPath) : p.total > 0 ? "\(p.stage.rawValue): \(Fmt.count(p.done)) of \(Fmt.count(p.total))"
+                         : "\(p.stage.rawValue)…")
             case .disk:
                 let used = model.disk?.used ?? 0
                 BigNumber(kicker: "Scanning \(model.diskName)", number: Fmt.bytes(model.progress.bytes),

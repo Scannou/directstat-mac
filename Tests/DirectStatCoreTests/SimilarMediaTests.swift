@@ -96,6 +96,43 @@ final class SimilarMediaTests: XCTestCase {
         XCTAssertEqual(group.reclaimable, outside.reduce(0) { $0 + $1.file.allocated })
     }
 
+    func testIdenticalOnly() throws {
+        try save(picture(seed: 1, width: 1200, height: 900), "a/original.png", type: .png)
+        try save(picture(seed: 1, width: 600, height: 450), "b/small.jpg", type: .jpeg, quality: 0.4)
+        try save(picture(seed: 1, width: 120, height: 90), "a/icon.png", type: .png)
+        // Large enough that the ends alone don't settle it. One byte in the
+        // middle of the last one is different.
+        var film = Data((0..<1_000_000).map { UInt8(truncatingIfNeeded: $0 &* 31 ^ ($0 >> 8)) })
+        try film.write(to: dir.appendingPathComponent("a/film.mkv"))
+        try film.write(to: dir.appendingPathComponent("b/film copy.mkv"))
+        film[500_000] ^= 1
+        try film.write(to: dir.appendingPathComponent("b/other film.mkv"))
+        for (from, to) in [("a/original.png", "b/exact.png"), ("a/icon.png", "b/icon.png")] {
+            try FileManager.default.copyItem(at: dir.appendingPathComponent(from), to: dir.appendingPathComponent(to))
+        }
+        try FileManager.default.linkItem(at: dir.appendingPathComponent("b/small.jpg"),
+                                         to: dir.appendingPathComponent("b/hardlink.jpg"))
+        for name in ["a/empty.png", "b/empty.png"] { try Data().write(to: dir.appendingPathComponent(name)) }
+
+        var options = SimilarOptions()
+        options.kinds = [.photos, .videos]
+        options.identicalOnly = true
+        let finder = SimilarFinder(options: options)
+        let report = try XCTUnwrap(finder.run(folders: [dir.path]))
+
+        let groups = report.groups.map { g in
+            Set(([g.best] + g.copies.map(\.file)).map { ($0.path as NSString).lastPathComponent })
+        }
+        XCTAssertEqual(Set(groups), [["original.png", "exact.png"], ["film.mkv", "film copy.mkv"]])
+        XCTAssertTrue(report.groups.allSatisfy { $0.copies.allSatisfy(\.identical) })
+        let photo = try XCTUnwrap(report.groups.first { $0.best.path.hasSuffix(".png") })
+        XCTAssertEqual([photo.best.width, photo.best.height, photo.copies[0].file.width], [1200, 900, 1200])
+        XCTAssertEqual(report.tooSmall, 2)
+        XCTAssertEqual(report.unsupported.count, 0)
+        XCTAssertEqual(report.unreadable.count, 0)
+        XCTAssertEqual(finder.progress.itemsRead, 7, "files with a size of their own aren't opened")
+    }
+
     func testVideoDistance() {
         func video(_ hashes: [UInt64?], duration: Double = 60, width: Int = 1920) -> MediaFile {
             MediaFile(path: "/v", width: width, height: 1080, duration: duration, hashes: hashes)

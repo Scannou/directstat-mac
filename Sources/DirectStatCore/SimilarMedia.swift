@@ -1,5 +1,6 @@
 import AVFoundation
 import CoreGraphics
+import CryptoKit
 import Darwin
 import Foundation
 import ImageIO
@@ -152,6 +153,9 @@ public enum MediaKind: Sendable { case photos, videos }
 public struct SimilarOptions: Sendable {
     /// What to look for. Photos are only compared to photos, videos to videos.
     public var kinds: [MediaKind] = [.photos]
+    /// Find only byte-for-byte copies. Much cheaper: pictures aren't decoded, and
+    /// a file is opened only if another one has the same size.
+    public var identicalOnly = false
     /// Most hash bits that may differ (for videos, the average per frame).
     public var maxHashDistance = 8
     /// Largest Vision feature distance that still counts as the same picture.
@@ -312,7 +316,11 @@ public final class SimilarFinder: @unchecked Sendable {
         report.scanTime = Date().timeIntervalSince(start)
 
         for kind in options.kinds {
-            compare(found[kind] ?? [], kind: kind, report: &report)
+            if options.identicalOnly {
+                findIdentical(found[kind] ?? [], kind: kind, report: &report)
+            } else {
+                compare(found[kind] ?? [], kind: kind, report: &report)
+            }
             if isCancelled { return nil }
         }
         report.groups.sort(by: SimilarGroup.byReclaimable)
@@ -385,6 +393,123 @@ public final class SimilarFinder: @unchecked Sendable {
         return false
     }
 
+    // MARK: - Identical files
+
+    /// Read from each end of a file before reading all of it.
+    static let sampleSize = 64 << 10
+
+    private struct ContentKey: Hashable { let bytes: Int64; let digest: Data }
+
+    /// Files that share a key with at least one other file.
+    private static func sets<K: Hashable>(_ files: [MediaFile], sharing key: (MediaFile) -> K) -> [[MediaFile]] {
+        Dictionary(grouping: files, by: key).values.filter { $0.count > 1 }
+    }
+
+    /// Like `compare`, but only for files with the same contents.
+    private func findIdentical(_ found: [MediaFile], kind: MediaKind, report: inout SimilarReport) {
+        report.compared += found.count
+        var start = Date()
+        let sameSize = SimilarFinder.sets(found.filter { $0.bytes > 0 }) { $0.bytes }.flatMap { $0 }
+        begin(.hashing, total: sameSize.count)
+        // Uncompressed pictures often have the same size. Both ends tell them
+        // apart without reading them whole.
+        let sampled = setsWithSameContents(sameSize, wholeFile: false, kind: kind, report: &report)
+        if isCancelled { return }
+        report.candidates += sampled.reduce(0) { $0 + $1.count }
+        report.hashTime += Date().timeIntervalSince(start)
+
+        start = Date()
+        let isDone = { (set: [MediaFile]) in set[0].bytes <= Int64(2 * SimilarFinder.sampleSize) }
+        let large = sampled.filter { !isDone($0) }.flatMap { $0 }
+        begin(.confirming, total: large.count)
+        let sets = sampled.filter(isDone)
+            + setsWithSameContents(large, wholeFile: true, kind: kind, report: &report)
+        if isCancelled { return }
+        // The files of a set are the same, so measuring one is enough.
+        let measured = parallelMap(sets.count, threads: options.effectiveThreads(kind)) { [self] i in
+            measure(sets[i][0], kind: kind)
+        }
+        if isCancelled { return }
+        for (set, size) in zip(sets, measured) {
+            // Without a size it is damaged or in an unknown format: still a copy.
+            if size.width > 0, min(size.width, size.height) < options.effectiveMinSide(kind) {
+                report.tooSmall += set.count
+                continue
+            }
+            let files = set.map { file in
+                var f = file
+                (f.width, f.height, f.duration) = (size.width, size.height, size.duration)
+                return f
+            }.sorted(by: MediaFile.byQuality)
+            report.groups.append(SimilarGroup(best: files[0], copies: files.dropFirst().map {
+                SimilarCopy(file: $0, identical: true, hashDistance: 0, visionDistance: nil)
+            }))
+        }
+        report.confirmTime += Date().timeIntervalSince(start)
+    }
+
+    private func setsWithSameContents(_ files: [MediaFile], wholeFile: Bool, kind: MediaKind,
+                                      report: inout SimilarReport) -> [[MediaFile]] {
+        let digests = parallelMap(files.count, threads: options.effectiveThreads(kind)) { [self] i -> Result<Data, POSIXError> in
+            currentPath.withLock { $0 = files[i].path }
+            defer { if !wholeFile { itemsRead.add(1, ordering: .relaxed) } }
+            return digest(files[i], wholeFile: wholeFile)
+        }
+        if isCancelled { return [] }
+        var keys: [String: ContentKey] = [:]
+        for (file, result) in zip(files, digests) {
+            switch result {
+            case .success(let d): keys[file.path] = ContentKey(bytes: file.bytes, digest: d)
+            case .failure(let e):
+                report.unreadable.append(SkippedFile(path: file.path, reason: String(cString: strerror(e.code.rawValue))))
+            }
+        }
+        return SimilarFinder.sets(files.filter { keys[$0.path] != nil }) { keys[$0.path]! }
+    }
+
+    /// SHA-256 of the whole file, or of its first and last `sampleSize` bytes.
+    /// After a cancel the result is incomplete and must not be used.
+    private func digest(_ file: MediaFile, wholeFile: Bool) -> Result<Data, POSIXError> {
+        func failure() -> Result<Data, POSIXError> { .failure(POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)) }
+        let fd = Darwin.open(file.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else { return failure() }
+        defer { close(fd) }
+        let sample = Int64(SimilarFinder.sampleSize)
+        let ranges = wholeFile || file.bytes <= 2 * sample
+            ? [0..<file.bytes] : [0..<sample, (file.bytes - sample)..<file.bytes]
+        let size = wholeFile ? 4 << 20 : 2 * SimilarFinder.sampleSize
+        let buffer = UnsafeMutableRawPointer.allocate(byteCount: size, alignment: 16)
+        defer { buffer.deallocate() }
+        var hash = SHA256()
+        for range in ranges {
+            var at = range.lowerBound
+            while at < range.upperBound, !isCancelled {
+                let n = pread(fd, buffer, min(size, Int(range.upperBound - at)), at)
+                if n < 0 { if errno == EINTR { continue }; return failure() }
+                // Shorter than when it was listed: it is being changed.
+                if n == 0 { return .failure(POSIXError(.EIO)) }
+                hash.update(bufferPointer: UnsafeRawBufferPointer(start: buffer, count: n))
+                at += Int64(n)
+            }
+        }
+        return .success(Data(hash.finalize()))
+    }
+
+    /// The file with its size in pixels and length, left at 0 if unknown.
+    private func measure(_ file: MediaFile, kind: MediaKind) -> MediaFile {
+        switch kind {
+        case .photos:
+            guard let source = SimilarFinder.open(file.path), let size = SimilarFinder.displaySize(source) else { return file }
+            var photo = file
+            (photo.width, photo.height) = size
+            return photo
+        case .videos:
+            return blocking(timeout: 20) {
+                try? await SimilarFinder.measureVideo(file, AVURLAsset(url: URL(fileURLWithPath: file.path)))?.video
+            }.flatMap { $0 } ?? file
+        }
+    }
+
     // MARK: - Finding files
 
     struct FileKey: Hashable { let device: dev_t; let inode: UInt64 }
@@ -398,7 +523,10 @@ public final class SimilarFinder: @unchecked Sendable {
             if options.kinds.contains(.photos), SimilarFinder.photoExtensions.contains(t.ext) { wanted[t.id] = .photos }
             guard options.kinds.contains(.videos) else { continue }
             if SimilarFinder.videoExtensions.contains(t.ext) { wanted[t.id] = .videos }
-            if SimilarFinder.unsupportedVideoExtensions.contains(t.ext) { unsupported.insert(t.id) }
+            if SimilarFinder.unsupportedVideoExtensions.contains(t.ext) {
+                // Comparing bytes works for any format.
+                if options.identicalOnly { wanted[t.id] = .videos } else { unsupported.insert(t.id) }
+            }
         }
         var stack = [(node: result.root, path: result.rootPath,
                       inLibrary: result.rootPath.contains(".photoslibrary/"))]
@@ -492,26 +620,33 @@ public final class SimilarFinder: @unchecked Sendable {
         return .ok(photo)
     }
 
-    private static func readVideo(_ file: MediaFile, minSide: Int) async -> Outcome {
-        let asset = AVURLAsset(url: URL(fileURLWithPath: file.path))
-        let size: CGSize, transform: CGAffineTransform, range: CMTimeRange
-        do {
-            guard let track = try await asset.loadTracks(withMediaType: .video).first else {
-                return .unreadable("no video in this file")
-            }
-            // The picture track's own length: sound often runs a little longer.
-            (size, transform, range) = try await track.load(.naturalSize, .preferredTransform, .timeRange)
-        } catch {
-            return .unreadable(error.localizedDescription)
-        }
-        guard range.duration.seconds.isFinite, range.duration.seconds > 0 else {
-            return .unreadable("unknown length")
-        }
+    /// Fills in the size and length. Nil if the file has no video track.
+    private static func measureVideo(_ file: MediaFile, _ asset: AVURLAsset) async throws
+        -> (video: MediaFile, range: CMTimeRange)? {
+        guard let track = try await asset.loadTracks(withMediaType: .video).first else { return nil }
+        // The picture track's own length: sound often runs a little longer.
+        let (size, transform, range) = try await track.load(.naturalSize, .preferredTransform, .timeRange)
         let shown = CGRect(origin: .zero, size: size).applying(transform)
         var video = file
         video.width = Int(shown.width.rounded())
         video.height = Int(shown.height.rounded())
-        video.duration = range.duration.seconds
+        video.duration = range.duration.seconds.isFinite ? max(0, range.duration.seconds) : 0
+        return (video, range)
+    }
+
+    private static func readVideo(_ file: MediaFile, minSide: Int) async -> Outcome {
+        let asset = AVURLAsset(url: URL(fileURLWithPath: file.path))
+        var video: MediaFile
+        let range: CMTimeRange
+        do {
+            guard let measured = try await measureVideo(file, asset) else {
+                return .unreadable("no video in this file")
+            }
+            (video, range) = measured
+        } catch {
+            return .unreadable(error.localizedDescription)
+        }
+        guard video.duration > 0 else { return .unreadable("unknown length") }
         guard min(video.width, video.height) >= minSide else { return .tooSmall }
 
         let generator = AVAssetImageGenerator(asset: asset)

@@ -28,21 +28,28 @@ final class SimilarModel: ObservableObject {
         }
     }
 
+    /// What a search looks for.
+    struct Query {
+        var media = Media.both
+        var identicalOnly = false
+        var adjective: String { identicalOnly ? "identical" : "similar" }
+    }
+
     // What to search next.
-    @Published var media = Media.both
+    @Published var query = Query()
     @Published var place = Place.pictures
     @Published private(set) var otherFolders: [String] = []
 
     @Published private(set) var progress = SimilarProgress()
     /// What the running search looks for.
-    @Published private(set) var searchingMedia = Media.both
+    @Published private(set) var searching = Query()
 
     // The last finished search. A cancelled one leaves it alone.
     @Published private(set) var finishedAt: Date?
     @Published private(set) var report = SimilarReport()
     @Published private(set) var review = SimilarReview()
     private(set) var searchedFolders: [String] = []
-    private(set) var searchedMedia = Media.both
+    private(set) var searched = Query()
     @Published private(set) var isTrashing = false
 
     private var finder: SimilarFinder?
@@ -86,14 +93,15 @@ final class SimilarModel: ObservableObject {
     // MARK: Search
 
     /// Calls `finished` when done, but not after a cancel.
-    func search(_ folders: [String], for media: Media, finished: @escaping @MainActor () -> Void) {
+    func search(_ folders: [String], for query: Query, finished: @escaping @MainActor () -> Void) {
         cancel()
         var options = SimilarOptions()
-        options.kinds = media.kinds
+        options.kinds = query.media.kinds
+        options.identicalOnly = query.identicalOnly
         let f = SimilarFinder(options: options)
         finder = f
         progress = SimilarProgress()
-        searchingMedia = media
+        searching = query
         timer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self, let f = self.finder else { return }
@@ -109,7 +117,7 @@ final class SimilarModel: ObservableObject {
                 self.report = report
                 self.review = SimilarReview(groups: report.groups)
                 self.searchedFolders = folders
-                self.searchedMedia = media
+                self.searched = query
                 self.finishedAt = Date()
                 finished()
             }
@@ -209,7 +217,7 @@ struct SimilarSetup: View {
                 Text("Find similar photos and videos").font(.system(size: 28, weight: .bold))
                 VStack(alignment: .leading, spacing: 8) {
                     Text("Look for").fontWeight(.semibold)
-                    Picker("Look for", selection: $model.media) {
+                    Picker("Look for", selection: $model.query.media) {
                         Text("Photos and Videos").tag(SimilarModel.Media.both)
                         Text("Photos").tag(SimilarModel.Media.photos)
                         Text("Videos").tag(SimilarModel.Media.videos)
@@ -217,6 +225,20 @@ struct SimilarSetup: View {
                     .pickerStyle(.segmented)
                     .labelsHidden()
                     .controlSize(.large)
+                }
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Match").fontWeight(.semibold)
+                    Picker("Match", selection: $model.query.identicalOnly) {
+                        Text("Similar and Identical").tag(false)
+                        Text("Identical Only").tag(true)
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .controlSize(.large)
+                    Text(model.query.identicalOnly
+                         ? "Only exact copies, byte for byte. Usually much faster: most files don't have to be opened."
+                         : "Also resized, recompressed and converted copies. Opens every file, so it can take a while.")
+                        .font(.callout).foregroundStyle(.secondary)
                 }
                 VStack(alignment: .leading, spacing: 8) {
                     Text("Look in").fontWeight(.semibold)
@@ -235,8 +257,8 @@ struct SimilarSetup: View {
                     .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 12))
                 }
                 HStack(spacing: 16) {
-                    Button { app.findSimilar(model.media, in: model.folders) } label: {
-                        Text("Find Similar").fontWeight(.semibold).padding(.horizontal, 6)
+                    Button { app.findSimilar(model.query, in: model.folders) } label: {
+                        Text(model.query.identicalOnly ? "Find Identical" : "Find Similar").fontWeight(.semibold).padding(.horizontal, 6)
                     }
                     .buttonStyle(.borderedProminent)
                     .keyboardShortcut(.defaultAction)
@@ -327,7 +349,7 @@ struct SimilarResults: View {
             header.padding(10)
             Divider()
             if model.review.groups.isEmpty {
-                Text(model.report.groups.isEmpty ? "No similar \(model.searchedMedia.name(or: true)) found." : "No more groups to review.")
+                Text(model.report.groups.isEmpty ? "No \(model.searched.adjective) \(model.searched.media.name(or: true)) found." : "No more groups to review.")
                     .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
@@ -366,7 +388,7 @@ struct SimilarResults: View {
             let extra = groups.reduce(0) { $0 + $1.items.count - 1 }
             Text("\(Fmt.count(groups.count)) groups · \(Fmt.count(extra)) extra copies · \(Fmt.bytes(groups.reduce(0) { $0 + $1.extraBytes }))")
                 .bold()
-            Text("\(Fmt.count(model.report.compared)) \(model.searchedMedia.name()) compared").foregroundStyle(.secondary)
+            Text("\(Fmt.count(model.report.compared)) \(model.searched.media.name()) compared").foregroundStyle(.secondary)
             if skippedCount > 0 {
                 Button("\(Fmt.count(skippedCount)) skipped") { showSkipped = true }
                     .buttonStyle(.link)
@@ -388,9 +410,11 @@ struct SimilarResults: View {
             Button("Tick Identical Copies") { model.tickIdentical() }
                 .help("Ticks only files that are the same byte for byte as one that stays")
                 .disabled(model.review.groups.isEmpty)
-            Button("Tick Similar Copies") { model.tickSimilar() }
-                .help("Ticks files that only look like the best one. Check them: burst shots can match too")
-                .disabled(model.review.groups.isEmpty)
+            if !model.searched.identicalOnly {
+                Button("Tick Similar Copies") { model.tickSimilar() }
+                    .help("Ticks files that only look like the best one. Check them: burst shots can match too")
+                    .disabled(model.review.groups.isEmpty)
+            }
             Button("Untick All") { model.untickAll() }
                 .disabled(model.review.ticked.isEmpty)
             Spacer()
@@ -533,7 +557,9 @@ private struct FileRow: View {
 
     private var details: String {
         let f = item.file
-        var parts = ["\(f.width) × \(f.height)", Fmt.bytes(f.bytes)]
+        var parts = [Fmt.bytes(f.bytes)]
+        // Unknown for formats macOS can't read.
+        if f.width > 0 { parts.insert("\(f.width) × \(f.height)", at: 0) }
         if f.duration > 0 {
             parts.append(Duration.seconds(f.duration).formatted(.time(pattern: f.duration >= 3600 ? .hourMinuteSecond : .minuteSecond)))
         }
