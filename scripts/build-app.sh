@@ -1,10 +1,15 @@
 #!/bin/bash
-# Builds build/DirectStat.app (release, ad-hoc signed).
+# Builds build/DirectStat.app (release; ad-hoc signed unless SIGN_ID is set).
 #
 # Environment:
 #   VERSION=1.2.0   app version (default: the VERSION file)
 #   BUILD_NUMBER=42 build number (default: number of commits)
 #   UNIVERSAL=1     build for both Apple Silicon and Intel (slower)
+#   SIGN_ID=...     "Developer ID Application" identity: its SHA-1 hash from
+#                   `security find-identity -v -p codesigning`, or just
+#                   "Developer ID Application" (codesign can't match a name with
+#                   accents). macOS then keeps permissions such as Full Disk
+#                   Access after a rebuild.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -56,5 +61,9 @@ PLIST
 
 # Hardened runtime: the app has Full Disk Access, so macOS must refuse to
 # load code injected through DYLD_INSERT_LIBRARIES and similar.
-codesign --force --options runtime --sign - "$APP"
+SIGN_ID="${SIGN_ID:--}"
+# Notarization needs Apple's timestamp; an ad-hoc signature can't have one.
+if [ "$SIGN_ID" = "-" ]; then TIMESTAMP=--timestamp=none; else TIMESTAMP=--timestamp; fi
+codesign --force --options runtime "$TIMESTAMP" --sign "$SIGN_ID" "$APP"
+codesign --verify --strict "$APP"
 echo "Built $APP (version $VERSION, build $BUILD_NUMBER, $(lipo -archs "$APP/Contents/MacOS/DirectStat"))"

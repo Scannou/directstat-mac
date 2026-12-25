@@ -36,12 +36,11 @@ Requires macOS 15 or later.
 
 1. Download the latest `DirectStat-x.y.z.dmg` from [Releases](../../releases), open it, and drag DirectStat onto
    the Applications folder.
-2. Open DirectStat. The app isn't notarized, so the first launch is blocked: open
-   **System Settings › Privacy & Security**, scroll down, and click **Open Anyway**.
+2. Open DirectStat. It is signed and notarized by Apple.
 3. To scan every folder, turn on DirectStat in **System Settings › Privacy & Security › Full Disk Access**.
 
-**Updating:** replace the app with the new version and repeat steps 2 and 3. macOS ties these permissions to the
-exact build. If DirectStat still can't read some folders, remove it from the Full Disk Access list and add it again.
+**Updating:** replace the app with the new version; Full Disk Access stays on. Only when coming from version 0.3.0 or
+older, which weren't signed, remove DirectStat from the Full Disk Access list and add it again.
 
 ## Similar photos and videos
 
@@ -122,7 +121,8 @@ swift test
 ```
 
 Needs macOS 15 and Xcode 16 or later (or the Swift 6 toolchain). To scan everything, add `build/DirectStat.app` to
-Full Disk Access; macOS forgets it after a rebuild, because the app is ad-hoc signed.
+Full Disk Access. macOS forgets it after a rebuild, because the app is ad-hoc signed. With a certificate from Apple it
+stays: `SIGN_ID="Developer ID Application" ./scripts/build-app.sh`.
 
 Debug builds (`swift build`, then `.build/debug/DirectStat`) have two extra flags: `--scan <path>` starts a scan on
 launch, and `--snapshot out.png --snapshot-after 10` saves a picture of the window and quits.
@@ -153,13 +153,24 @@ The `VERSION` file holds the version being developed: the next one to be release
    ```
 
    GitHub Actions checks that the tag matches `VERSION` and has a changelog section, runs the tests, builds a
-   universal (Apple Silicon + Intel) app, and publishes a release with `DirectStat-x.y.z.dmg` and its SHA-256.
+   universal (Apple Silicon + Intel) app, signs it, has Apple notarize it, and publishes a release with `DirectStat-x.y.z.dmg` and its SHA-256.
    The release notes are the changelog section, the install steps and the commits since the previous tag;
    `scripts/release-notes.sh v<version>` prints the first and last part.
 5. Set `VERSION` to the next version (for example `0.4.0` → `0.4.1`) and commit it, so development builds
    carry the new number.
 
-To build the same disk image locally: `./scripts/package-release.sh` (output in `dist/`).
+To build the same disk image locally: `./scripts/package-release.sh` (output in `dist/`). It is signed and notarized
+only if `SIGN_ID` and `NOTARY_PROFILE` are set, as explained at the top of the script.
+
+Signing on GitHub needs five repository secrets (Settings › Secrets and variables › Actions). Without them a release
+stops before it builds anything.
+
+| Secret | What |
+|---|---|
+| `DEVELOPER_ID_APP_P12_BASE64` | "Developer ID Application" certificate with its key, exported as `.p12`, in Base64 |
+| `P12_PASSWORD` | The password of that file |
+| `NOTARY_KEY_P8_BASE64` | App Store Connect API key (`.p8`), in Base64 |
+| `NOTARY_KEY_ID`, `NOTARY_ISSUER` | The key's ID and its issuer |
 
 ## License
 

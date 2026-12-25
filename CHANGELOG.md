@@ -30,6 +30,9 @@ page only.
 
 ### Changed
 
+- DirectStat is now signed and notarized by Apple: it opens without a detour through
+  System Settings, and keeps Full Disk Access after an update. When coming from an
+  older version, remove it from the Full Disk Access list once and add it again.
 - Similar photos and videos: results are a compact list with aligned columns
   and each file's last-modified date. Locations start with the drive's name.
 

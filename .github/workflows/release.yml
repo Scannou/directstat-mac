@@ -4,6 +4,13 @@ name: Release
 # CHANGELOG.md, push main, wait for CI to pass, then push a matching tag:
 #   git tag "v$(cat VERSION)" && git push origin "v$(cat VERSION)"
 # Then bump VERSION for the next round of development.
+#
+# Needs these repository secrets (Settings › Secrets and variables › Actions):
+#   DEVELOPER_ID_APP_P12_BASE64  "Developer ID Application" certificate and key
+#   P12_PASSWORD                 its password
+#   NOTARY_KEY_P8_BASE64         App Store Connect API key
+#   NOTARY_KEY_ID, NOTARY_ISSUER
+# Without them the release stops: users expect a notarized app.
 on:
   push:
     tags: ["v[0-9]+.[0-9]+.[0-9]+"]
@@ -33,14 +40,60 @@ jobs:
           # Fails if CHANGELOG.md has no section for this version.
           ./scripts/release-notes.sh "$GITHUB_REF_NAME" summary > /dev/null
 
+      - name: Check signing secrets
+        env:
+          COMPLETE: ${{ secrets.DEVELOPER_ID_APP_P12_BASE64 != '' && secrets.P12_PASSWORD != '' && secrets.NOTARY_KEY_P8_BASE64 != '' && secrets.NOTARY_KEY_ID != '' && secrets.NOTARY_ISSUER != '' }}
+        run: |
+          if [ "$COMPLETE" != true ]; then
+            echo "::error::Signing secrets are missing. See the top of .github/workflows/release.yml"
+            exit 1
+          fi
+
       - name: Toolchain
         run: swift --version
 
       - name: Test
         run: swift test
 
-      - name: Build and package
-        run: ./scripts/package-release.sh "${GITHUB_REF_NAME#v}"
+      # After the tests, so they never run while the key is on the machine.
+      - name: Import the signing certificate
+        env:
+          APP_P12: ${{ secrets.DEVELOPER_ID_APP_P12_BASE64 }}
+          P12_PASSWORD: ${{ secrets.P12_PASSWORD }}
+        run: |
+          keychain="$RUNNER_TEMP/signing.keychain-db"
+          echo "SIGNING_KEYCHAIN=$keychain" >> "$GITHUB_ENV"
+          password="$(openssl rand -hex 24)"
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings -lut 7200 "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          printf '%s' "$APP_P12" | base64 --decode > "$RUNNER_TEMP/app.p12"
+          security import "$RUNNER_TEMP/app.p12" -k "$keychain" -P "$P12_PASSWORD" -T /usr/bin/codesign
+          rm "$RUNNER_TEMP/app.p12"
+          # Lets codesign use the key without asking.
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$password" "$keychain" > /dev/null
+          security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
+          id="$(security find-identity -v -p codesigning "$keychain" | awk '/Developer ID Application/ {print $2; exit}')"
+          if [ -z "$id" ]; then
+            echo "::error::No valid Developer ID Application certificate in DEVELOPER_ID_APP_P12_BASE64"
+            exit 1
+          fi
+          echo "SIGN_ID=$id" >> "$GITHUB_ENV"
+
+      - name: Build, sign, notarize and package
+        env:
+          NOTARY_KEY_P8: ${{ secrets.NOTARY_KEY_P8_BASE64 }}
+          NOTARY_KEY_ID: ${{ secrets.NOTARY_KEY_ID }}
+          NOTARY_ISSUER: ${{ secrets.NOTARY_ISSUER }}
+        run: |
+          export NOTARY_KEY="$RUNNER_TEMP/notary.p8"
+          trap 'rm -f "$NOTARY_KEY"' EXIT
+          printf '%s' "$NOTARY_KEY_P8" | base64 --decode > "$NOTARY_KEY"
+          ./scripts/package-release.sh "${GITHUB_REF_NAME#v}"
+
+      - name: Remove the signing certificate
+        if: always() && env.SIGNING_KEYCHAIN != ''
+        run: security delete-keychain "$SIGNING_KEYCHAIN"
 
       - name: Publish release
         env:
