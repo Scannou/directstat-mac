@@ -3,8 +3,13 @@ import Foundation
 import ImageIO
 import UniformTypeIdentifiers
 
+if CommandLine.arguments.dropFirst().first == "similar" {
+    runSimilar(Array(CommandLine.arguments.dropFirst(2)))
+}
+
 let usage = """
 usage: directstat-cli [path] [--top N] [--depth N] [--threads N] [--png out.png] [--size WxH]
+       directstat-cli similar <folder>...   (find photos that look the same; see similar --help)
 
 Scans a folder (default: current folder; "/" = whole disk) and prints the
 largest folders, largest files, file types, and cleanup suggestions.
