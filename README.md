@@ -2,38 +2,29 @@
 
 # DirectStat
 
-A disk usage viewer for macOS: see which folders fill your disk and what is safe to delete.
-Native SwiftUI + AppKit, no dependencies.
+A disk usage viewer for macOS. See which folders fill your disk and what is safe to delete, and find
+duplicate and similar photos and videos.
+
+Free and open source (MIT). Native SwiftUI + AppKit for Apple Silicon and Intel, no dependencies.
 
 ![DirectStat showing a folder tree sorted by size with modification dates, cleanup suggestions, and a treemap](docs/screenshot.png)
 
-## Why
-
-When the disk is full, you need answers to two questions: *which folders are big*, and *what can I safely delete*.
-DirectStat answers both in one window: a folder tree sorted by size, a treemap, and file types side by side,
-plus a **Cleanup** list that recognizes caches and build output and says which are safe to delete.
-It also shows how much used space no folder accounts for. Free, open source (MIT), and native on Apple Silicon
-and Intel.
-
 ## Features
 
-- **Folder tree** with a "% of parent" bar, size, item count and last-modified date.
-  Click a column header to sort by name, size, items or date
-- **Treemap** with cushion shading, colored by file type. Click to select, hover for path and size
-- **Cleanup** tab: finds known space hogs (Xcode DerivedData, caches, `node_modules`,
-  Docker image, Gradle/npm/Maven caches, iPhone backups, Trash…), labeled "Safe to delete" or "Review first"
-- **Largest Files** and **File Types** tabs
-- **Similar photos and videos**: finds copies in another size, quality or format across folders and drives.
-  Look for photos, videos or both, or only for identical files, which is much faster.
-  Compare them side by side, tick the extra ones and move them to the Trash. One file of every group always stays
-- **One window**: results stay in memory until you quit, so you can go back and open them again without a rescan
+- **Folder tree**: sort by size, name, item count or last-modified date
+- **Treemap**: files as tiles sized by the space they take, colored by type. Click to select, hover for path and size
+- **Cleanup**: finds known space hogs (Xcode DerivedData, app and tool caches, `node_modules`, Docker image,
+  iPhone backups, Trash…) and labels them "Safe to delete" or "Review first"
+- **Largest Files** and **File Types** lists
+- **Similar photos and videos**: finds extra copies across folders and drives, [see below](#similar-photos-and-videos)
 - **Not in this scan**: on whole-disk scans, shows used space no folder accounts for (snapshots, system, no access)
-- Move to Trash (Delete key) or delete permanently, with the tree and treemap updated in place.
-  ⌘-click or ⇧-click to select several items and delete them in one go
-- Fast parallel scanner (`getattrlistbulk`), sizes match `du` (allocated bytes, hard links counted once)
+- **Delete in place**: move one or several items to the Trash, or delete them permanently. Tree and treemap update
+  without a rescan
+- **Fast**: parallel scanner built on `getattrlistbulk`. Results stay in memory until you quit
 - **Private**: no network access at all. File names and sizes never leave your Mac
 
-![Similar photos and videos: groups of matching files with their dimensions, size and match, one copy ticked for the Trash](docs/similar.png)
+Sizes in the folder tree match `du`: space on disk, with hard links counted once. Copies made with Finder's
+Duplicate share their data, but each one is counted in full, so deleting one can free less than shown.
 
 ## Install
 
@@ -45,26 +36,102 @@ Requires macOS 15 or later.
    **System Settings › Privacy & Security**, scroll down, and click **Open Anyway**.
 3. To scan every folder, turn on DirectStat in **System Settings › Privacy & Security › Full Disk Access**.
 
-## Build and run
+**Updating:** replace the app with the new version and repeat steps 2 and 3. macOS ties these permissions to the
+exact build. If DirectStat still can't read some folders, remove it from the Full Disk Access list and add it again.
+
+## Similar photos and videos
+
+![Similar photos and videos: groups of matching files with their dimensions, size and match, one copy ticked for the Trash](docs/similar.png)
+
+Pick what to look for (photos, videos or both) and where. You can compare several folders or drives with each other.
+
+| Match | Finds | Speed |
+|---|---|---|
+| **Similar and Identical** | Also copies in another size, quality or format | Opens every file |
+| **Identical Only** | Exact copies, byte for byte, in any photo or video format it knows, MKV and WebM included | Usually much faster: opens only files that share their size with another one |
+
+Each group lists the best copy first: most pixels, then largest file. Click a preview to compare the group side by
+side, tick the copies you don't need, and move them to the Trash. One file of every group always stays. Copies that
+share their data on disk aren't counted as space you can free.
+
+**How similar files are matched**
+
+- **Photos**: by a perceptual hash, confirmed with Apple's Vision framework
+- **Videos**: by ten frames, length and proportions
+
+**Good to know**
+
+- **Check before deleting**: burst shots, fixed-camera recordings and slideshows can match by mistake. Only copies
+  marked "Identical" are the same byte for byte
+- **Not found**: cropped or rotated photos, trimmed videos, versions with added black bars
+- **Skipped**: files that are only in iCloud, very small pictures, and app data in `~/Library` (except cloud drives).
+  The similar search also skips formats macOS can't read, such as MKV and WebM
+- **Photos libraries**: their photos are compared, but can only be deleted in the Photos app
+
+## Keyboard shortcuts
+
+| Keys | Action |
+|---|---|
+| ⇧⌘N, ⇧⌘H, ⌘O | Scan the whole disk, the home folder, or a folder you choose |
+| ⌘R, ⌘[ | Scan again, go back |
+| Delete, ⌥⌘⌫ | Move the selection to the Trash, delete it permanently |
+| ⌘+, ⌘-, ⌘↑ | Zoom the treemap in or out, select the parent folder |
+| Space, ←, →, Esc | Similar results: compare the selected file's group, previous or next group, back to the list |
+
+## Command line
+
+`directstat-cli` isn't part of the download. Run it from a copy of this repository; it needs Xcode 16 or later, or the
+Swift 6 toolchain. It never changes or deletes your files.
+
+```sh
+swift run -c release directstat-cli ~ --top 10 --depth 2 --png treemap.png
+```
+
+Prints the largest folders, largest files, file types and cleanup suggestions, and saves the treemap as a picture.
+
+```sh
+swift run -c release directstat-cli similar ~/Pictures /Volumes/Backup            # photos
+swift run -c release directstat-cli similar --videos ~/Movies /Volumes/Backup     # videos
+swift run -c release directstat-cli similar --identical ~/Pictures                # exact copies only
+```
+
+Runs the same search as the app. `--show-skipped` lists files it couldn't read, with the reason. For a hard disk, try
+`--threads 2`. `similar --help` shows all options, including the match limits.
+
+## Development
+
+### Build and run
 
 ```sh
 ./scripts/build-app.sh          # creates build/DirectStat.app
 open build/DirectStat.app
+swift test
 ```
 
-Requires macOS 15 and Xcode (or the Swift 6 toolchain).
+Needs macOS 15 and Xcode 16 or later (or the Swift 6 toolchain). To scan everything, add `build/DirectStat.app` to
+Full Disk Access; macOS forgets it after a rebuild, because the app is ad-hoc signed.
 
-To scan everything, add `build/DirectStat.app` in **System Settings › Privacy & Security › Full Disk Access**.
-The app is ad-hoc signed, so macOS may ask again after a rebuild.
+Debug builds (`swift build`, then `.build/debug/DirectStat`) have two extra flags: `--scan <path>` starts a scan on
+launch, and `--snapshot out.png --snapshot-after 10` saves a picture of the window and quits.
 
-## Releasing
+### Layout
+
+| Path | What |
+|---|---|
+| `Sources/DirectStatCore` | Scanner, tree model, treemap layout/renderer, cleanup rules, similar photo/video search |
+| `Sources/DirectStat` | The Mac app (SwiftUI, with an `NSOutlineView` for the tree) |
+| `Sources/directstat-cli` | Command-line version |
+| `Tests/DirectStatCoreTests` | Unit tests |
+
+### Releasing
 
 The `VERSION` file holds the version being developed: the next one to be released.
 
-1. In [CHANGELOG.md](CHANGELOG.md), rename `## [Unreleased]` to `## [<version>] - <date>`, open a new empty
+1. If there are new features, raise the middle number in `VERSION` (for example `0.3.1` → `0.4.0`).
+2. In [CHANGELOG.md](CHANGELOG.md), rename `## [Unreleased]` to `## [<version>] - <date>`, open a new empty
    `## [Unreleased]` above it, and update the compare links at the bottom.
-2. Push `main` and wait for the CI workflow to pass. It runs the tests and builds the disk image.
-3. Tag that commit and push the tag:
+3. Push `main` and wait for the CI workflow to pass. It runs the tests and builds the disk image.
+4. Tag that commit and push the tag:
 
    ```sh
    git tag "v$(cat VERSION)"
@@ -75,55 +142,10 @@ The `VERSION` file holds the version being developed: the next one to be release
    universal (Apple Silicon + Intel) app, and publishes a release with `DirectStat-x.y.z.dmg` and its SHA-256.
    The release notes are the changelog section, the install steps and the commits since the previous tag;
    `scripts/release-notes.sh v<version>` prints the first and last part.
-4. Set `VERSION` to the next version (for example `0.3.0` → `0.3.1`) and commit it, so development builds
+5. Set `VERSION` to the next version (for example `0.4.0` → `0.4.1`) and commit it, so development builds
    carry the new number.
 
 To build the same disk image locally: `./scripts/package-release.sh` (output in `dist/`).
-
-## Command line
-
-```sh
-swift run -c release directstat-cli ~ --top 10 --depth 2 --png treemap.png
-```
-
-Prints the largest folders, largest files, file types and cleanup suggestions.
-
-### Similar photos and videos
-
-The same search as in the app, without deleting:
-
-```sh
-swift run -c release directstat-cli similar ~/Pictures /Volumes/Backup            # photos
-swift run -c release directstat-cli similar --videos ~/Movies /Volumes/Backup     # videos
-swift run -c release directstat-cli similar --identical ~/Pictures                # exact copies only
-```
-
-Finds copies that look the same even in another size, quality or format, within and across the given folders.
-Each group lists the best copy first (most pixels, then largest file). It only reads files and never deletes any.
-
-- **Photos** are matched by a perceptual hash and confirmed with Apple's Vision framework
-- **Videos** are matched by ten frames, length and proportions
-- **Exact copies only** (`--identical`, or "Identical Only" in the app): usually much faster, because only files
-  that share their size with another one are opened. Works for every video format, MKV and WebM included
-- **Not found**: cropped or rotated photos, trimmed videos, versions with added black bars
-- **Check before deleting**: burst shots, fixed-camera recordings and slideshows can match by mistake.
-  Only copies marked `identical` are the same byte for byte
-- **Skipped**: files that are only in iCloud, app data in `~/Library` (except cloud drives), and formats macOS can't read, such as MKV and WebM.
-  `--show-skipped` lists unreadable and unsupported files with the reason
-
-`directstat-cli similar --help` shows all options, including the match limits. For a hard disk, try `--threads 2`.
-
-## Layout
-
-| Path | What |
-|---|---|
-| `Sources/DirectStatCore` | Scanner, tree model, treemap layout/renderer, cleanup rules, similar photo/video search |
-| `Sources/DirectStat` | The Mac app (SwiftUI, with an `NSOutlineView` for the tree) |
-| `Sources/directstat-cli` | Command-line version |
-| `Tests/DirectStatCoreTests` | `swift test` |
-
-Dev flags, debug builds only (`swift build`, then `.build/debug/DirectStat`): `--scan <path>` starts a scan on
-launch; `--snapshot out.png --snapshot-after 10` saves a picture of the window and quits.
 
 ## License
 
