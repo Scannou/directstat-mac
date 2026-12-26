@@ -2,8 +2,8 @@
 
 # DirectStat
 
-A disk usage viewer for macOS. See which folders fill your disk and what is safe to delete, and find
-duplicate and similar photos and videos.
+A disk usage viewer for macOS. See where your disk space went and what is safe to delete, and find duplicate files,
+including photos and videos that only look alike.
 
 **Website: [scannou.github.io/directstat-mac](https://scannou.github.io/directstat-mac/)**
 
@@ -44,7 +44,7 @@ older, which weren't signed, remove DirectStat from the Full Disk Access list an
 
 ## Duplicate and similar files
 
-![Similar photos and videos: groups of matching files with their date, dimensions, size and match, two copies ticked for the Trash, and a suggestion to merge two folders](docs/similar.png)
+![Duplicate files: groups of identical photos and documents, one copy in each ticked for the Trash, with a warning to be careful and a suggestion to merge two folders](docs/duplicates.png)
 
 Pick what to look for (photos, videos, both, or all files) and where. You can compare several folders or drives with each other.
 
@@ -90,7 +90,7 @@ yourself is searched. Still check that nothing needs a file exactly where it is.
 | ⌘R, ⌘[ | Scan again, go back |
 | Delete, ⌥⌘⌫ | Move the selection to the Trash, delete it permanently |
 | ⌘+, ⌘-, ⌘↑ | Zoom the treemap in or out, select the parent folder |
-| ↑, ↓, Space | Similar results: select a file, compare its group side by side |
+| ↑, ↓, Space | Duplicates: select a file, compare its group side by side |
 | ←, →, Esc | Compare: previous or next group, back to the list |
 
 ## Command line
