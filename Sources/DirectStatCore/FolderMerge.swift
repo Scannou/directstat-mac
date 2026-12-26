@@ -133,6 +133,17 @@ public final class FolderMerge: @unchecked Sendable {
         // File names on Mac disks usually ignore case.
         var taken = Set(to.map { $0.relative.lowercased() })
         let atPath = Dictionary(to.map { ($0.relative.lowercased(), $0) }, uniquingKeysWith: { a, _ in a })
+        // A link in the target would lead the copies out of it.
+        let links = Set(to.filter(\.isLink).map { $0.relative.lowercased() })
+        for f in from {
+            var folder = (f.relative as NSString).deletingLastPathComponent
+            while !folder.isEmpty {
+                if links.contains(folder.lowercased()) {
+                    throw Problem(reason: "\(Paths.location(target + "/" + folder)) is a link to another place. Merge these folders in Finder.")
+                }
+                folder = (folder as NSString).deletingLastPathComponent
+            }
+        }
         steps.store(0, ordering: .relaxed)
         total.store(from.count, ordering: .relaxed)
 
@@ -225,7 +236,10 @@ public final class FolderMerge: @unchecked Sendable {
         for e in missing {
             if isCancelled { throw Problem(reason: "Stopped.") }
             guard Stamp(e.source) == e.stamp else { throw changed(e.source) }
-            try fm.createDirectory(atPath: (e.target as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
+            let folder = (e.target as NSString).deletingLastPathComponent
+            try fm.createDirectory(atPath: folder, withIntermediateDirectories: true)
+            // The plan made sure of this; a folder may have been replaced since.
+            guard DeleteCheck.problem(path: folder, isDirectory: true) == nil else { throw changed(folder) }
             // Fails if something is there by now. Keeps dates and tags.
             try fm.copyItem(atPath: e.source, toPath: e.target)
             guard try isSame(e) else {

@@ -108,6 +108,24 @@ final class FolderMergeTests: XCTestCase {
         XCTAssertEqual(try merge.plan().copied, 0, "all copies were made the first time")
     }
 
+    func testNeverCopiesThroughALink() throws {
+        let fm = FileManager.default
+        try setUpFolders()
+        try fm.createDirectory(atPath: dir + "/elsewhere", withIntermediateDirectories: true)
+        try fm.removeItem(atPath: dir + "/into/sub")
+        try fm.createSymbolicLink(atPath: dir + "/into/sub", withDestinationPath: dir + "/elsewhere")
+        XCTAssertThrowsError(try FolderMerge(source: dir + "/from", into: dir + "/into").plan())
+
+        // Replaced by a link only after the plan was made.
+        try fm.removeItem(atPath: dir + "/into/sub")
+        let merge = FolderMerge(source: dir + "/from", into: dir + "/into")
+        let plan = try merge.plan()
+        try fm.createSymbolicLink(atPath: dir + "/into/sub", withDestinationPath: dir + "/elsewhere")
+        XCTAssertThrowsError(try merge.run(plan, trash: trash))
+        XCTAssertEqual(tree("elsewhere"), [])
+        XCTAssertEqual(tree("from").count, 7)
+    }
+
     func testRefusesWhatItCannotMerge() throws {
         try setUpFolders()
         XCTAssertThrowsError(try FolderMerge(source: dir + "/from", into: dir + "/from/sub").plan())
