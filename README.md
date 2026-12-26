@@ -5,9 +5,13 @@
 A disk usage viewer for macOS. See where your disk space went and what is safe to delete, and find duplicate files,
 including photos and videos that only look alike.
 
-**Website: [scannou.github.io/directstat-mac](https://scannou.github.io/directstat-mac/)**
+Native SwiftUI + AppKit, no dependencies.
 
-Free and open source (MIT). Native SwiftUI + AppKit for Apple Silicon and Intel, no dependencies.
+Status: the latest release is 0.4.0; `main` is working toward 0.4.1. macOS 15 or later (Apple Silicon and Intel).
+Downloads are on the [Releases](https://github.com/Scannou/directstat-mac/releases) page.
+
+DirectStat is free and open source (MIT). If it is useful to you, you can
+[support it on Ko-fi](https://ko-fi.com/scannou).
 
 ![DirectStat showing a folder tree sorted by size with modification dates, cleanup suggestions, and a treemap](docs/screenshot.png)
 
@@ -160,8 +164,8 @@ The `VERSION` file holds the version being developed: the next one to be release
    universal (Apple Silicon + Intel) app, signs it, has Apple notarize it, and publishes a release with `DirectStat-x.y.z.dmg` and its SHA-256.
    The release notes are the changelog section, the install steps and the commits since the previous tag;
    `scripts/release-notes.sh v<version>` prints the first and last part.
-5. Set `VERSION` to the next version (for example `0.4.0` → `0.4.1`) and commit it, so development builds
-   carry the new number.
+5. Set `VERSION` to the next version (for example `0.4.0` → `0.4.1`), so development builds carry the new number.
+   Update both versions in the "Status" line at the top of this file, and commit.
 
 To build the same disk image locally: `./scripts/package-release.sh` (output in `dist/`). It is signed and notarized
 only if `SIGN_ID` and `NOTARY_PROFILE` are set, as explained at the top of the script.
