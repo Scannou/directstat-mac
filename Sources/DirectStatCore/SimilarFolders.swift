@@ -1,10 +1,10 @@
 import Foundation
 
-/// Two folders that hold mostly the same photos and videos, subfolders included.
+/// Two folders that hold mostly the same files, subfolders included.
 public struct SimilarFolders: Sendable, Equatable, Identifiable {
     public struct Side: Sendable, Equatable {
         public let path: String
-        /// Photos and videos in it, and their size on disk.
+        /// Files of the searched kinds in it, and their size on disk.
         public let count: Int
         public let bytes: Int64
         /// How many of them have a match in the other folder.
@@ -51,8 +51,8 @@ public struct SimilarFolders: Sendable, Equatable, Identifiable {
         var inner: [Pair: Set<Pair>] = [:]
         for g in groups {
             let files = ([g.best] + g.copies.map(\.file)).filter { !$0.inPhotosLibrary }.map(\.path)
-            // A burst with hundreds of files says little and would take long.
-            guard files.count <= 40 else { continue }
+            // A file that is everywhere says little and would take long.
+            guard files.count <= 20 else { continue }
             for (i, x) in files.enumerated() {
                 for y in files.dropFirst(i + 1) {
                     var (fx, fy) = parent(x) < parent(y) ? (x, y) : (y, x)

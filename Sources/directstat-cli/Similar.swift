@@ -2,7 +2,8 @@ import DirectStatCore
 import Foundation
 
 private let similarUsage = """
-usage: directstat-cli similar <folder>... [--videos] [--identical] [--top N] [--threads N]
+usage: directstat-cli similar <folder>... [--videos | --all-files] [--identical]
+                              [--top N] [--threads N]
                               [--min-side PX] [--hash-distance N] [--vision-distance X]
                               [--no-vision] [--show-skipped]
 
@@ -10,6 +11,8 @@ Finds photos (or videos) that look the same, even in another size, quality or fo
 Give several folders to compare them with each other. Only reads files.
 
   --videos             compare videos instead of photos
+  --all-files          identical files of any kind, without small files, apps, code
+                       projects and system folders
   --identical          only byte-for-byte copies: much faster, the match limits don't apply
   --top N              groups to print, 0 = all (default 20)
   --threads N          files read at once (default: all cores, 4 for videos; try 2 for a hard disk)
@@ -39,6 +42,7 @@ func runSimilar(_ arguments: [String]) -> Never {
     while let a = args.next() {
         switch a {
         case "--videos": options.kinds = [.videos]
+        case "--all-files": options.kinds = [.photos, .videos, .others]; options.identicalOnly = true
         case "--identical": options.identicalOnly = true
         case "--top": top = number(a, atLeast: 0)
         case "--threads": options.threads = number(a, atLeast: 1)
@@ -78,12 +82,12 @@ func runSimilar(_ arguments: [String]) -> Never {
     ticker.cancel()
     if showProgress { FileHandle.standardError.write("\r\u{1B}[K".data(using: .utf8)!) }
 
-    printReport(report, kind: options.kinds[0], identicalOnly: options.identicalOnly, top: top, showSkipped: showSkipped)
+    printReport(report, kind: options.kinds.last!, identicalOnly: options.identicalOnly, top: top, showSkipped: showSkipped)
     exit(0)
 }
 
 private func printReport(_ r: SimilarReport, kind: MediaKind, identicalOnly: Bool, top: Int, showSkipped: Bool) {
-    let noun = kind == .photos ? "photos" : "videos"
+    let noun = kind == .photos ? "photos" : kind == .videos ? "videos" : "files"
     let shown = top == 0 ? r.groups[...] : r.groups.prefix(top)
     for (n, g) in shown.enumerated() {
         print("Group \(n + 1): \(g.copies.count + 1) \(noun), \(fmt(g.reclaimable)) in extra copies")

@@ -29,7 +29,7 @@ struct DirectStatApp: App {
                 Button("Choose Folder…") { model.chooseFolder() }
                     .keyboardShortcut("o")
                     .disabled(model.isScanning)
-                Button("Find Similar Photos and Videos…") { model.openSimilarSetup() }
+                Button("Find Duplicate and Similar Files…") { model.openSimilarSetup() }
                     .disabled(model.isScanning)
                 Divider()
                 Button("Scan Again") { model.scanAgain() }

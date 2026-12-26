@@ -87,12 +87,12 @@ struct StartView: View {
     }
 
     private var similarRow: some View {
-        StartRow(icon: "photo.on.rectangle", title: "Similar photos and videos",
+        StartRow(icon: "doc.on.doc", title: "Duplicate and similar files",
                  detail: similar.finishedText
-                     ?? "Find near-duplicates and choose which to delete",
+                     ?? "Copies of any file, and photos and videos that look alike",
                  showResults: similar.finishedAt == nil ? nil : { model.showResults(.similar) }) {
             Button { model.openSimilarSetup() } label: { Text("Find…").frame(minWidth: 64) }
-                .accessibilityLabel("Find similar photos and videos")
+                .accessibilityLabel("Find duplicate and similar files")
         }
     }
 }

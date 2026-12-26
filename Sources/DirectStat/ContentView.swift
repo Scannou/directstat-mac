@@ -38,11 +38,12 @@ struct ContentView: View {
                             Text("All").tag(MediaKind?.none)
                             Text("Photos").tag(MediaKind?.some(.photos))
                             Text("Videos").tag(MediaKind?.some(.videos))
+                            if similar.searched.media == .all { Text("Other").tag(MediaKind?.some(.others)) }
                         }
                         .pickerStyle(.segmented)
                         // Away from Scan Again, which isn't part of the switch.
                         .padding(.trailing, 16)
-                        .help("Show photos, videos or both. Buttons act only on what is shown")
+                        .help("Show only one kind of file. Buttons act only on what is shown")
                     }
                 }
                 ToolbarItem(placement: .primaryAction) {

@@ -150,7 +150,8 @@ public enum PerceptualHash {
     public static func distance(_ a: UInt64, _ b: UInt64) -> Int { (a ^ b).nonzeroBitCount }
 }
 
-public enum MediaKind: Sendable { case photos, videos }
+/// `others` are all files that aren't photos or videos.
+public enum MediaKind: Sendable { case photos, videos, others }
 
 public struct SimilarOptions: Sendable {
     /// What to look for. Photos are only compared to photos, videos to videos.
@@ -172,7 +173,11 @@ public struct SimilarOptions: Sendable {
     public var threads: Int?
     public init() {}
 
-    func effectiveMinSide(_ kind: MediaKind) -> Int { minSide ?? (kind == .photos ? 200 : 100) }
+    /// Other files can only be the same or not.
+    var comparesContents: Bool { identicalOnly || anyFile }
+    var anyFile: Bool { kinds.contains(.others) }
+
+    func effectiveMinSide(_ kind: MediaKind) -> Int { minSide ?? (anyFile ? 0 : kind == .photos ? 200 : 100) }
     func effectiveThreads(_ kind: MediaKind) -> Int {
         let cores = ProcessInfo.processInfo.activeProcessorCount
         return max(1, threads ?? (kind == .photos ? cores : min(cores, 4)))
@@ -370,7 +375,7 @@ public final class SimilarFinder: @unchecked Sendable {
         var costs: [Double] = [], items = 0
         for kind in options.kinds {
             var files = found[kind] ?? []
-            if options.identicalOnly {
+            if options.comparesContents {
                 files = SimilarFinder.sameSize(files).flatMap { $0 }
                 costs.append(files.reduce(0) { $0 + SimilarFinder.sampleCost + Double($1.bytes) })
             } else {
@@ -388,7 +393,7 @@ public final class SimilarFinder: @unchecked Sendable {
             before += cost
             if isStopped {
                 report.notCompared += files.count
-            } else if options.identicalOnly {
+            } else if options.comparesContents {
                 findIdentical(files, kind: kind, part: part, report: &report)
             } else {
                 compare(files, kind: kind, part: part, report: &report)
@@ -607,6 +612,7 @@ public final class SimilarFinder: @unchecked Sendable {
     /// The file with its size in pixels and length, left at 0 if unknown.
     private func measure(_ file: MediaFile, kind: MediaKind) -> MediaFile {
         switch kind {
+        case .others: return file
         case .photos:
             guard let source = SimilarFinder.open(file.path), let size = SimilarFinder.displaySize(source) else { return file }
             var photo = file
@@ -623,6 +629,31 @@ public final class SimilarFinder: @unchecked Sendable {
 
     struct FileKey: Hashable { let device: dev_t; let inode: UInt64 }
 
+    /// Smaller files are left out of a search for any file: many are the same
+    /// by design, and deleting them frees nothing.
+    static let minOtherSize: Int64 = 10_000
+
+    /// Folders with files that a program needs where they are, even if the same
+    /// file is somewhere else too. Only for a search for any file.
+    private func belongsToProgram(_ d: DirNode, path: String, parent: String) -> Bool {
+        let name = d.name
+        if name.hasPrefix(".") || ["node_modules", "Pods", "DerivedData", "__pycache__", "site-packages",
+                                   "Backups.backupdb"].contains(name) { return true }
+        // Code repositories, and Ableton projects with their collected samples.
+        if d.subdirs.contains(where: { $0.name == ".git" || $0.name == "Ableton Project Info" }) { return true }
+        let system: Set = ["System", "Library", "Applications", "private", "usr", "opt", "bin", "sbin", "cores"]
+        if Paths.withoutDataVolume(parent) == "/", system.contains(name) { return true }
+        // Every user's own Library, on other drives too.
+        let folders = parent.split(separator: "/")
+        if name == "Library", folders.count >= 2, folders[folders.count - 2] == "Users" {
+            return Paths.withoutDataVolume(path) != NSHomeDirectory() + "/Library"
+        }
+        // Apps, libraries and documents that are folders inside.
+        return name.contains(".")
+            && (try? URL(fileURLWithPath: path).resourceValues(forKeys: [.isPackageKey]))?.isPackage == true
+            && !name.hasSuffix(".photoslibrary")
+    }
+
     /// `appData` is a parameter so tests can use another folder.
     func collect(_ result: ScanResult, into found: inout [MediaKind: [MediaFile]], seen: inout Set<FileKey>,
                  report: inout SimilarReport, appData: String = NSHomeDirectory() + "/Library") {
@@ -634,7 +665,7 @@ public final class SimilarFinder: @unchecked Sendable {
             if SimilarFinder.videoExtensions.contains(t.ext) { wanted[t.id] = .videos }
             if SimilarFinder.unsupportedVideoExtensions.contains(t.ext) {
                 // Comparing bytes works for any format.
-                if options.identicalOnly { wanted[t.id] = .videos } else { unsupported.insert(t.id) }
+                if options.comparesContents { wanted[t.id] = .videos } else { unsupported.insert(t.id) }
             }
         }
         var stack = [(node: result.root, path: result.rootPath,
@@ -651,12 +682,17 @@ public final class SimilarFinder: @unchecked Sendable {
                 // inside this folder isn't affected.
                 if isAppData && d.name != "Mobile Documents" && d.name != "CloudStorage" { continue }
                 if [".Trash", ".Trashes"].contains(d.name) || d.name.hasSuffix(".app") { continue }
+                if options.anyFile, !isLibrary, belongsToProgram(d, path: base + d.name, parent: path) { continue }
                 stack.append((d, base + d.name, inLibrary || isLibrary))
             }
             if isLibrary || isAppData { continue }
             for f in node.files where !f.name.hasPrefix("._") {
                 let isUnsupported = unsupported.contains(f.typeID)
-                let kind = wanted[f.typeID]
+                var kind = wanted[f.typeID]
+                if options.anyFile {
+                    if f.size < SimilarFinder.minOtherSize || f.name.hasPrefix(".") { continue }
+                    kind = kind ?? .others
+                }
                 guard isUnsupported || kind != nil else { continue }
                 let file = base + f.name
                 var st = stat()
@@ -693,6 +729,7 @@ public final class SimilarFinder: @unchecked Sendable {
             currentPath.withLock { $0 = found[i].path }
             defer { itemsRead.add(1, ordering: .relaxed) }
             switch kind {
+            case .others: return .unreadable("not a photo or video")
             case .photos: return SimilarFinder.readPhoto(found[i], minSide: minSide)
             case .videos:
                 // A damaged file must not hold up the whole run.

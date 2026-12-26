@@ -122,7 +122,12 @@ final class AppModel: ObservableObject {
         switch target {
         case .disk: return diskName
         case .home: return "Home folder"
-        case .similar: return "Similar photos and videos"
+        case .similar:
+            switch screen {
+            case .scanning: return similar.searching.title
+            case .results: return similar.searched.title
+            default: return "Duplicate and similar files"
+            }
         case .folder(let path): return FileManager.default.displayName(atPath: path)
         }
     }

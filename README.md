@@ -18,8 +18,8 @@ Free and open source (MIT). Native SwiftUI + AppKit for Apple Silicon and Intel,
 - **Cleanup**: finds known space hogs (Xcode DerivedData, app and tool caches, `node_modules`, Docker image,
   iPhone backups, Trash…) and labels them "Safe to delete" or "Review first"
 - **Largest Files** and **File Types** lists
-- **Similar photos and videos**: finds extra copies across folders and drives, and merges folders that hold the same
-  files, [see below](#similar-photos-and-videos)
+- **Duplicate and similar files**: finds copies of any file across folders and drives, photos and videos that look
+  alike, and folders worth merging, [see below](#duplicate-and-similar-files)
 - **Not in this scan**: on whole-disk scans, shows used space no folder accounts for (snapshots, system, no access)
 - **Delete in place**: move one or several items to the Trash, or delete them permanently. Tree and treemap update
   without a rescan
@@ -42,21 +42,20 @@ Requires macOS 15 or later.
 **Updating:** replace the app with the new version; Full Disk Access stays on. Only when coming from version 0.3.0 or
 older, which weren't signed, remove DirectStat from the Full Disk Access list and add it again.
 
-## Similar photos and videos
+## Duplicate and similar files
 
 ![Similar photos and videos: groups of matching files with their date, dimensions, size and match, two copies ticked for the Trash, and a suggestion to merge two folders](docs/similar.png)
 
-Pick what to look for (photos, videos or both) and where. You can compare several folders or drives with each other.
+Pick what to look for (photos, videos, both, or all files) and where. You can compare several folders or drives with each other.
 
 | Match | Finds | Speed |
 |---|---|---|
 | **Similar and Identical** | Also copies in another size, quality or format | Opens every file |
-| **Identical Only** | Exact copies, byte for byte, in any photo or video format it knows, MKV and WebM included | Usually much faster: opens only files that share their size with another one |
+| **Identical Only** | Exact copies, byte for byte, in any format, MKV and WebM included. The only choice for All Files | Usually much faster: opens only files that share their size with another one |
 
 Each group lists the best copy first: most pixels, then largest file. Click a preview to compare the group side by
 side, tick the copies you don't need, and move them to the Trash. One file of every group always stays. Copies that
-share their data on disk aren't counted as space you can free. After a search for both, you can show only photos or only
-videos.
+share their data on disk aren't counted as space you can free. You can show only one kind of file in the results.
 
 **Similar folders:** if two folders hold mostly the same files, DirectStat suggests merging them. You choose which one
 stays. Files it doesn't have yet are copied into it and checked, never over another file; only then the other folder goes
@@ -65,7 +64,11 @@ to the Trash, as a whole, so you can put it back. This covers all files in the f
 **Stop** ends a long search early and keeps the matches found so far. Files are read in order of their names, so copies
 with similar names are found early.
 
-**How similar files are matched**
+**All Files** leaves out files under 10 KB and places where a program needs its copies: apps and other packages, hidden
+files, code repositories, `node_modules` and similar folders, Ableton projects, and system folders. A project you pick
+yourself is searched. Still check that nothing needs a file exactly where it is.
+
+**How similar photos and videos are matched**
 
 - **Photos**: by a perceptual hash, confirmed with Apple's Vision framework
 - **Videos**: by ten frames, length and proportions
@@ -105,6 +108,7 @@ Prints the largest folders, largest files, file types and cleanup suggestions, a
 swift run -c release directstat-cli similar ~/Pictures /Volumes/Backup            # photos
 swift run -c release directstat-cli similar --videos ~/Movies /Volumes/Backup     # videos
 swift run -c release directstat-cli similar --identical ~/Pictures                # exact copies only
+swift run -c release directstat-cli similar --all-files ~/Documents ~/Downloads   # exact copies of any file
 ```
 
 Runs the same search as the app. `--show-skipped` lists files it couldn't read, with the reason. For a hard disk, try

@@ -134,6 +134,40 @@ final class SimilarMediaTests: XCTestCase {
         XCTAssertEqual(finder.progress.itemsRead, 7, "files with a size of their own aren't opened")
     }
 
+    func testAnyFileLeavesProgramsAlone() throws {
+        let data = Data((0..<20_000).map { UInt8(truncatingIfNeeded: $0 &* 7 ^ ($0 >> 5)) })
+        func put(_ path: String, _ d: Data? = nil) throws {
+            let url = dir.appendingPathComponent(path)
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try (d ?? data).write(to: url)
+        }
+        let kept = ["Docs/report.pdf", "Backup/report copy.pdf", "Backup/no extension"]
+        for p in kept { try put(p) }
+        for p in ["Tool.app/Contents/x.bin", "Repo/.git/config", "Repo/lib/x.bin", "web/node_modules/a/x.bin", ".hidden/x.bin",
+                  "Docs/.x.bin", "Song Project/Ableton Project Info/a.cfg", "Song Project/Samples/x.wav", "Notes.rtfd/x.bin",
+                  "Users/me/Library/x.bin"] { try put(p) }
+        // Too small to matter.
+        for p in ["Docs/a.txt", "Backup/a.txt"] { try put(p, Data("same".utf8)) }
+        try save(picture(seed: 1, width: 150, height: 100), "Docs/small.png", type: .png)
+        try put("Docs/small padded.png", Data(repeating: 1, count: 30_000))
+        try put("Backup/small padded.png", Data(repeating: 1, count: 30_000))
+
+        var options = SimilarOptions()
+        options.kinds = [.photos, .videos, .others]
+        let report = try XCTUnwrap(SimilarFinder(options: options).run(folders: [dir.path]))
+        let root = DiskScanner.resolveRoot(dir.path).path + "/"
+        let groups = Dictionary(grouping: report.groups, by: \.kind).mapValues { gs in
+            Set(gs.flatMap { [$0.best] + $0.copies.map(\.file) }.map { $0.path.replacingOccurrences(of: root, with: "") })
+        }
+        XCTAssertEqual(groups[.others], Set(kept))
+        XCTAssertEqual(groups[.photos], ["Docs/small padded.png", "Backup/small padded.png"], "damaged pictures count too")
+        XCTAssertTrue(report.groups.allSatisfy { $0.copies.allSatisfy(\.identical) })
+
+        // Asked for explicitly: a project itself can be searched.
+        let repo = try XCTUnwrap(SimilarFinder(options: options).run(folders: [dir.path + "/Repo", dir.path + "/Docs"]))
+        XCTAssertEqual(repo.groups.count, 1)
+    }
+
     /// Stops as soon as `count` items are read, and returns the partial report.
     private func stopEarly(_ options: SimilarOptions, after count: Int) throws -> (SimilarReport, SimilarProgress) {
         let finder = SimilarFinder(options: options)

@@ -8,13 +8,15 @@ final class SimilarModel: ObservableObject {
     enum Place { case pictures, home, other }
 
     enum Media {
-        case both, photos, videos
+        case both, photos, videos, others, all
 
         var kinds: [MediaKind] {
             switch self {
             case .both: return [.photos, .videos]
             case .photos: return [.photos]
             case .videos: return [.videos]
+            case .others: return [.others]
+            case .all: return [.photos, .videos, .others]
             }
         }
 
@@ -24,6 +26,8 @@ final class SimilarModel: ObservableObject {
             case .both: return or ? "photos or videos" : "photos and videos"
             case .photos: return "photos"
             case .videos: return "videos"
+            case .others: return "other files"
+            case .all: return "files"
             }
         }
     }
@@ -31,7 +35,11 @@ final class SimilarModel: ObservableObject {
     /// What a search looks for.
     struct Query {
         var media = Media.both
-        var identicalOnly = false
+        /// The user's choice, for photos and videos.
+        var wantsIdentical = false
+        /// Any other file can only be the same or not.
+        var identicalOnly: Bool { wantsIdentical || media == .all }
+        var title: String { media == .all ? "Duplicate files" : "Similar photos and videos" }
         var adjective: String { identicalOnly ? "identical" : "similar" }
     }
 
@@ -186,12 +194,13 @@ final class SimilarModel: ObservableObject {
         }
     }
     /// Only if both were searched for.
-    var canChooseKind: Bool { searched.media == .both && !review.isEmpty }
+    var canChooseKind: Bool { [.both, .all].contains(searched.media) && !review.isEmpty }
     /// What the list is about, for use in a sentence.
     var shownMedia: Media {
         switch review.kind {
         case .photos: return .photos
         case .videos: return .videos
+        case .others: return .others
         case nil: return searched.media
         }
     }
@@ -314,13 +323,15 @@ final class SimilarModel: ObservableObject {
         let unlike = review.tickedWithoutIdentical
         let warning = unlike == 0 ? "" : "\(unlike) of \(files.count) only look similar to the file that stays. "
             + "Make sure they aren't different shots.\n\n"
+        let others = review.shown.contains { g in g.kind == .others && g.items.contains { review.isTicked($0) } }
+        let needed = others ? "Be careful: a program or project may need its copy exactly where it is. If you don't know what a file is for, keep it.\n\n" : ""
         let shown = 8
         var list = files.prefix(shown).map { Paths.display($0.path) }
         if files.count > shown { list.append("…and \(files.count - shown) more") }
         alert.informativeText = (review.tickedBytes == 0
             ? "These files share their data with others on the disk, so this frees almost no space. "
             : "\(Fmt.bytes(review.tickedBytes)). The space is freed when you empty the Trash. ")
-            + "At least one file of every group stays.\n\n" + warning + list.joined(separator: "\n")
+            + "At least one file of every group stays.\n\n" + warning + needed + list.joined(separator: "\n")
         alert.addButton(withTitle: "Move to Trash")
         alert.addButton(withTitle: "Cancel")
         MainWindow.present(alert) { [weak self] confirmed in
@@ -371,13 +382,14 @@ struct SimilarSetup: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 24) {
-                Text("Find similar photos and videos").font(.system(size: 28, weight: .bold))
+                Text("Find duplicate and similar files").font(.system(size: 28, weight: .bold))
                 VStack(alignment: .leading, spacing: 8) {
                     Text("Look for").fontWeight(.semibold)
                     Picker("Look for", selection: $model.query.media) {
                         Text("Photos and Videos").tag(SimilarModel.Media.both)
                         Text("Photos").tag(SimilarModel.Media.photos)
                         Text("Videos").tag(SimilarModel.Media.videos)
+                        Text("All Files").tag(SimilarModel.Media.all)
                     }
                     .pickerStyle(.segmented)
                     .labelsHidden()
@@ -385,14 +397,18 @@ struct SimilarSetup: View {
                 }
                 VStack(alignment: .leading, spacing: 8) {
                     Text("Match").fontWeight(.semibold)
-                    Picker("Match", selection: $model.query.identicalOnly) {
+                    Picker("Match", selection: Binding(
+                        get: { model.query.identicalOnly }, set: { model.query.wantsIdentical = $0 })) {
                         Text("Similar and Identical").tag(false)
                         Text("Identical Only").tag(true)
                     }
                     .pickerStyle(.segmented)
                     .labelsHidden()
                     .controlSize(.large)
-                    Text(model.query.identicalOnly
+                    .disabled(model.query.media == .all)
+                    Text(model.query.media == .all
+                         ? "Leaves out files under 10 KB, apps, code and Ableton projects, and system folders, which need their copies."
+                         : model.query.identicalOnly
                          ? "Only exact copies, byte for byte. Usually much faster: most files don't have to be opened."
                          : "Also resized, recompressed and converted copies. Opens every file, so it can take a while.")
                         .font(.callout).foregroundStyle(.secondary)
@@ -415,7 +431,7 @@ struct SimilarSetup: View {
                 }
                 HStack(spacing: 16) {
                     Button { app.findSimilar(model.query, in: model.chosenFolders) } label: {
-                        Text(model.query.identicalOnly ? "Find Identical" : "Find Similar").fontWeight(.semibold).padding(.horizontal, 6)
+                        Text(model.query.media == .all ? "Find Duplicates" : model.query.identicalOnly ? "Find Identical" : "Find Similar").fontWeight(.semibold).padding(.horizontal, 6)
                     }
                     .buttonStyle(.borderedProminent)
                     .keyboardShortcut(.defaultAction)
@@ -589,6 +605,10 @@ private struct SimilarList: View {
         VStack(spacing: 0) {
             titles
             Divider()
+            if model.review.shown.contains(where: { $0.kind == .others }) {
+                OtherFilesWarning()
+                Divider()
+            }
             if !model.folders.isEmpty {
                 FolderSuggestion()
                 Divider()
@@ -664,6 +684,22 @@ private struct SimilarList: View {
         let r = model.report
         return r.unreadable.count + r.unsupported.count + r.notDownloaded + r.tooSmall + r.blank
             + r.unreadableFolders + r.visionFailures
+    }
+}
+
+/// Unlike a photo, any other file may be there twice for a reason.
+private struct OtherFilesWarning: View {
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 10) {
+            Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+            Text("**Be careful what you remove.** A program or project may need its copy exactly where it is. If you don't know what a file is for, keep it.")
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 22)
+        .padding(.vertical, 9)
+        .background(Color.orange.opacity(0.14))
+        .accessibilityElement(children: .combine)
     }
 }
 
@@ -968,7 +1004,9 @@ private struct Preview: View {
                 Image(nsImage: image).resizable().interpolation(.high)
                     .aspectRatio(contentMode: fills ? .fill : .fit)
             } else if failed {
-                Image(systemName: "photo").font(fillsWide ? .body : .largeTitle).foregroundStyle(.gray)
+                // No preview: the icon Finder shows.
+                Image(nsImage: NSWorkspace.shared.icon(forFile: path)).resizable().scaledToFit()
+                    .frame(maxWidth: 128, maxHeight: 128).padding(fillsWide ? 4 : 0)
             } else {
                 ProgressView().controlSize(.small)
             }

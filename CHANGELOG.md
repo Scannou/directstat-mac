@@ -11,6 +11,11 @@ page only.
 
 ### Added
 
+- Duplicates of any file: "All Files" finds identical copies of everything, not only
+  photos and videos. It leaves out files under 10 KB and places where copies are needed:
+  apps, code and Ableton projects, and system folders. A warning above the results
+  reminds you that other programs may need theirs too. On the command line:
+  `directstat-cli similar --all-files`.
 - Similar photos and videos: choose to look for only photos, only videos or both.
 - Similar photos and videos: "Identical Only" finds just byte-for-byte copies.
   It is usually much faster, and also covers video formats macOS can't play. On the
