@@ -9,6 +9,10 @@ page only.
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-26
+
+Finds duplicates of any file, merges folders with the same files, and is now signed and notarized by Apple.
+
 ### Added
 
 - Duplicates of any file: "All Files" finds identical copies of everything, not only
@@ -78,5 +82,6 @@ everything in one window.
   back, or press ⌘Q to quit.
 - "Rescan" is now called "Scan Again" (⌘R).
 
-[Unreleased]: https://github.com/Scannou/directstat-mac/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/Scannou/directstat-mac/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/Scannou/directstat-mac/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/Scannou/directstat-mac/compare/v0.2.1...v0.3.0
