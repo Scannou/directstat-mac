@@ -26,10 +26,14 @@ enum MainWindow {
 
     /// Shows an alert as a sheet. `then` gets true for the first button.
     static func present(_ alert: NSAlert, then: @escaping @MainActor (Bool) -> Void = { _ in }) {
+        present(alert, response: { then($0 == .alertFirstButtonReturn) })
+    }
+
+    static func present(_ alert: NSAlert, response done: @escaping @MainActor (NSApplication.ModalResponse) -> Void) {
         guard let window else { return }
         if !window.isVisible { show() }
         alert.beginSheetModal(for: window) { response in
-            MainActor.assumeIsolated { then(response == .alertFirstButtonReturn) }
+            MainActor.assumeIsolated { done(response) }
         }
     }
 

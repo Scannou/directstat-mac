@@ -15,6 +15,9 @@ struct DirectStatApp: App {
         }
         .defaultSize(width: 1280, height: 820)
         .commands {
+            CommandGroup(replacing: .appInfo) {
+                Button("About DirectStat") { AboutSheet.show() }
+            }
             // Where Settings… would be: this is the only setting.
             CommandGroup(replacing: .appSettings) {
                 Toggle("Notify When a Scan Finishes", isOn: $notifies)

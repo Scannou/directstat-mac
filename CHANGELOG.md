@@ -31,6 +31,8 @@ page only.
 - Similar photos and videos: suggests folders that hold mostly the same files, and
   merges them into the one you choose. Files are never overwritten, and the other
   folder goes to the Trash as a whole.
+- About DirectStat shows when it was built, the license, and links to the website and
+  to Ko-fi.
 - "Remove All" clears the list of folders to compare.
 
 ### Changed
